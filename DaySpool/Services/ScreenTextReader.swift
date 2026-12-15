@@ -11,11 +11,33 @@ enum ScreenTextReader {
     static func read(pid: pid_t, target: FocusedWindow, previous: Data?) async throws -> Snapshot? {
         try Task.checkCancellation()
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        let matches = content.windows.filter { window in
-            window.owningApplication?.processID == pid && window.isOnScreen &&
-                (window.title == nil || window.title == target.title) && sameFrame(window.frame, target.frame)
+        // Filter to standard layer-0 windows of the focused process matching the focused window frame.
+        // Note: Chrome/Electron/WeChat often format SCWindow.title slightly differently from AXTitle
+        // (e.g. Chrome appends " - Google Chrome - Profile" in AXTitle but omits it in SCWindow.title).
+        let sameFrameWindows = content.windows.filter { window in
+            window.owningApplication?.processID == pid &&
+                window.isOnScreen &&
+                window.windowLayer == 0 &&
+                sameFrame(window.frame, target.frame)
         }
-        guard matches.count == 1, let window = matches.first else { return nil }
+        let window: SCWindow? = {
+            if let exact = sameFrameWindows.first(where: { $0.title == target.title }) {
+                return exact
+            }
+            if !target.title.isEmpty,
+               let fuzzy = sameFrameWindows.first(where: { win in
+                   guard let t = win.title, !t.isEmpty else { return false }
+                   return target.title.hasPrefix(t) || t.hasPrefix(target.title) ||
+                       target.title.contains(t) || t.contains(target.title)
+               }) {
+                return fuzzy
+            }
+            if sameFrameWindows.count == 1 {
+                return sameFrameWindows.first
+            }
+            return nil
+        }()
+        guard let window else { return nil }
         try Task.checkCancellation()
         let config = SCStreamConfiguration()
         let scale = min(2, 2400 / max(window.frame.width, window.frame.height))
@@ -64,7 +86,7 @@ enum ScreenTextReader {
     }
 
     private static func sameFrame(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
-        abs(lhs.minX - rhs.minX) <= 3 && abs(lhs.minY - rhs.minY) <= 3 &&
-            abs(lhs.width - rhs.width) <= 3 && abs(lhs.height - rhs.height) <= 3
+        abs(lhs.minX - rhs.minX) <= 6 && abs(lhs.minY - rhs.minY) <= 6 &&
+            abs(lhs.width - rhs.width) <= 6 && abs(lhs.height - rhs.height) <= 6
     }
 }

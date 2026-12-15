@@ -2,23 +2,33 @@ import Foundation
 
 struct FileChangePolicy: Sendable {
     private static let dataPrefix = "/System/Volumes/Data"
-    private static let tempNames: Set<Substring> = [".DS_Store", ".git", "node_modules", "DerivedData", "__pycache__"]
-    private static let tempSuffixes = [".tmp", ".crdownload", ".part", ".swp", ".sqlite-wal", ".sqlite-shm"]
+    private static let tempNames: Set<Substring> = [
+        ".DS_Store", ".git", "node_modules", "DerivedData", "__pycache__",
+        ".build", ".next", ".nuxt", ".turbo", ".venv", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache", ".swiftpm", ".gradle", "Pods", "xcuserdata"
+    ]
+    private static let tempSuffixes = [
+        ".tmp", ".crdownload", ".part", ".swp", ".sqlite-wal", ".sqlite-shm",
+        "-wal", "-shm", "-journal", ".pyc", ".pyo", ".o", ".d", ".dia", ".pcm", ".log", ".lock", ".lck"
+    ]
     let excludedTrees: [String]
     let includedTrees: [String]
+    var homeHiddenPrefix: String? = nil
     var onlyWithin: String? = nil
 
     static func desktop(home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Self {
         .init(excludedTrees: [
             "/System", "/Network", "/Volumes", "/dev", "/private/var", "/private/tmp", "/tmp", "/var",
-            "/Library/Caches", "/Library/Logs", "/Library/Updates", "/.fseventsd", "/.Spotlight-V100",
-            "/.DocumentRevisions-V100", "/.Trashes", "/.TemporaryItems", home + "/.Trash", home + "/Library"
-        ], includedTrees: [home + "/Library/CloudStorage", home + "/Library/Mobile Documents"])
+            "/Library", "/Applications", "/opt/homebrew", "/usr",
+            "/.fseventsd", "/.Spotlight-V100", "/.DocumentRevisions-V100", "/.Trashes", "/.TemporaryItems",
+            home + "/.Trash", home + "/Library"
+        ], includedTrees: [home + "/Library/CloudStorage", home + "/Library/Mobile Documents"],
+              homeHiddenPrefix: home + "/.")
     }
 
-    /// Only exclusion paths without exceptions are suitable for the OS-side filter.
+    /// Only exclusion paths without exceptions are suitable for the OS-side filter (macOS limit: 8).
     var streamExclusions: [String] {
-        let heavy = excludedTrees.filter { ["/private/var", "/private/tmp", "/Library/Caches", "/Library/Updates"].contains($0) }
+        let heavy = excludedTrees.filter { ["/private/var", "/private/tmp", "/Library", "/Applications"].contains($0) }
         return Array((heavy + heavy.map { Self.dataPrefix + $0 }).prefix(8))
     }
 
@@ -36,11 +46,16 @@ struct FileChangePolicy: Sendable {
         let path = Self.canonicalPath(raw)
         guard path.hasPrefix("/"), path.utf8.count <= 4_096 else { return nil }
         if let onlyWithin, !Self.inTree(path, Self.canonicalPath(onlyWithin)) { return nil }
+        if let homeHiddenPrefix, path.hasPrefix(homeHiddenPrefix) { return nil }
         if !includedTrees.contains(where: { Self.inTree(path, $0) }),
            excludedTrees.contains(where: { Self.inTree(path, $0) }) { return nil }
         let parts = path.split(separator: "/")
         guard let name = parts.last, !parts.contains(where: { Self.tempNames.contains($0) }),
               !name.hasPrefix("._"), !name.hasSuffix("~") else { return nil }
+        // Ignore opaque bundle internals (Photos Library, .app auto-updates)
+        if parts.dropLast().contains(where: { $0.hasSuffix(".photoslibrary") || $0.hasSuffix(".app") }) {
+            return nil
+        }
         let lower = name.lowercased()
         guard !Self.tempSuffixes.contains(where: lower.hasSuffix)
         else { return nil }

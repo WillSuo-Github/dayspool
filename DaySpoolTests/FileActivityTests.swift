@@ -14,6 +14,17 @@ final class FileActivityTests: XCTestCase {
         XCTAssertNil(policy.acceptedPath("/Volumes/External/trip.pdf"))
         XCTAssertNil(policy.acceptedPath("/Users/example/Library/Application Support/DaySpool/journal.sqlite"))
         XCTAssertNil(policy.acceptedPath("/Users/example/Downloads/trip.pdf.crdownload"))
+        XCTAssertNil(policy.acceptedPath("/Users/example/project/.build/debug/app"))
+        XCTAssertNil(policy.acceptedPath("/Users/example/.cache/tool/index.json"))
+        XCTAssertNil(policy.acceptedPath("/Users/example/project/app.db-wal"))
+        XCTAssertNil(policy.acceptedPath("/Users/example/.config/magpie/state.json"))
+        XCTAssertNil(policy.acceptedPath("/Users/example/.omp/agent/session.json"))
+        XCTAssertNil(policy.acceptedPath("/Library/Application Support/ZeroTier/One/peers.d/a"))
+        XCTAssertNil(policy.acceptedPath("/Applications/Google Chrome.app/Contents/Frameworks/Helper"))
+        XCTAssertNil(policy.acceptedPath("/Users/example/Pictures/Photos Library.photoslibrary/database/Photos.sqlite"))
+        XCTAssertNil(policy.acceptedPath("/opt/homebrew/Library/Taps/homebrew/formula.rb"))
+        XCTAssertEqual(policy.acceptedPath("/Users/example/files/code/project/main.swift"),
+                       "/Users/example/files/code/project/main.swift")
     }
 
     func testAutosavesMergeAndLargeFoldersAreCompacted() throws {

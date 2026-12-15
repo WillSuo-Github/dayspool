@@ -4,9 +4,35 @@ import CoreGraphics
 import Foundation
 import Observation
 
+enum SidebarSection: Hashable, Identifiable {
+    case overview
+    case timeline
+    case files
+    case reports(ReportKind)
+
+    var id: String {
+        switch self {
+        case .overview: "overview"
+        case .timeline: "timeline"
+        case .files: "files"
+        case .reports(let kind): "report:\(kind.rawValue)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .overview: "Overview"
+        case .timeline: "Timeline"
+        case .files: "File Activity"
+        case .reports(let kind): "\(kind.title) Reports"
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class DaySpoolModel {
+    // MARK: - Settings & Permissions
     var accepted: Bool
     var paused: Bool
     var textEnabled: Bool
@@ -16,26 +42,91 @@ final class DaySpoolModel {
     private(set) var codexEnabled: Bool
     private(set) var codexPath: String
     var reportLanguage: String
+
+    // MARK: - Live Status & Diagnostics
     var generating = false
+    var generatingPeriodID: String?
     var statusMessage: String?
     var captureError: String?
     var accessibilityGranted = false
     var screenGranted = false
-    var journal: [JournalEvent] = []
-    var reportList: [StoredReport] = []
-    var search = "" { didSet { reloadJournal() } }
-    var journalKind: EventKind? { didSet { reloadJournal() } }
+    var liveSession: JournalEvent?
 
+    // MARK: - Navigation & Filtering
+    var activeSection: SidebarSection = .overview {
+        didSet {
+            if activeSection == .files {
+                selectedAppFilter = nil
+                selectedAppFilterName = nil
+                selectedHourFilter = nil
+            }
+            scheduleJournalReload(debounce: false)
+        }
+    }
+    var selectedDate: Date = Calendar.current.startOfDay(for: Date()) {
+        didSet {
+            let normalized = calendar.startOfDay(for: selectedDate)
+            if normalized != selectedDate {
+                selectedDate = normalized
+                return
+            }
+            selectedHourFilter = nil
+            scheduleDayAnalyticsReload()
+            scheduleJournalReload(debounce: false)
+        }
+    }
+    var showAllDates = false {
+        didSet {
+            if showAllDates { selectedHourFilter = nil }
+            scheduleJournalReload(debounce: false)
+        }
+    }
+    var search = "" {
+        didSet { scheduleJournalReload(debounce: true) }
+    }
+    var timelineMode: TimelineMode = .story {
+        didSet { scheduleJournalReload(debounce: false) }
+    }
+    var timelineKinds: Set<EventKind> = [.activity, .edit, .ocr] {
+        didSet { scheduleJournalReload(debounce: false) }
+    }
+    var selectedAppFilter: String? {
+        didSet { scheduleJournalReload(debounce: false) }
+    }
+    var selectedAppFilterName: String?
+    var selectedHourFilter: Int? {
+        didSet { scheduleJournalReload(debounce: false) }
+    }
+
+    // MARK: - Loaded Data
+    var journal: [JournalEvent] = []
+    var timelineBlocks: [TimelineBlock] = []
+    var isLoadingJournal = false
+    var hasMoreEvents = false
+    var daySummary: DaySummary = .empty()
+    var todaySummary: DaySummary = .empty()
+    var isLoadingSummary = false
+    var activeDays: [Date] = []
+    var databaseStats: DatabaseStats = .empty
+    var reportList: [StoredReport] = []
+
+    // MARK: - Internal State
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let store: JournalStore?
     @ObservationIgnored private var capture: CaptureCoordinator?
     @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var job: Task<Void, Never>?
     @ObservationIgnored private var jobID: UUID?
+    @ObservationIgnored private var journalTask: Task<Void, Never>?
+    @ObservationIgnored private var summaryTask: Task<Void, Never>?
+    @ObservationIgnored private var statsTask: Task<Void, Never>?
+    @ObservationIgnored private var changeDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var calendar = ReportCalendar.local()
     @ObservationIgnored private var nextQueueScan = Date.distantPast
     @ObservationIgnored private var nextCodexAttempt = Date.distantPast
     @ObservationIgnored private var codexSince: Date?
+    @ObservationIgnored private var currentLimit = 200
+    private let pageSize = 200
     private let testing: Bool
     private let fixtureWindow: String?
 
@@ -64,6 +155,8 @@ final class DaySpoolModel {
         if let zone = defaults.string(forKey: "journalTimeZone").flatMap(TimeZone.init(identifier:)) {
             calendar.timeZone = zone
         }
+        selectedDate = calendar.startOfDay(for: Date())
+
         do {
             if testing {
                 store = try JournalStore(path: ":memory:")
@@ -76,12 +169,19 @@ final class DaySpoolModel {
             } else {
                 store = try JournalStore.local()
             }
+        } catch {
+            store = nil
+            captureError = error.localizedDescription
         }
-        catch { store = nil; captureError = error.localizedDescription }
+
         if let store, !testing {
-            capture = CaptureCoordinator(store: store, fixtureWindow: fixtureWindow,
-                                         onChange: { [weak self] in self?.reloadJournal() },
-                                         onError: { [weak self] in self?.captureError = $0 })
+            capture = CaptureCoordinator(
+                store: store,
+                fixtureWindow: fixtureWindow,
+                onChange: { [weak self] in self?.handleStoreMutation() },
+                onLiveSession: { [weak self] session in self?.handleLiveSessionUpdate(session) },
+                onError: { [weak self] in self?.captureError = $0 }
+            )
             capture?.start()
             applyCaptureSettings()
             if fixtureWindow == nil, ProcessInfo.processInfo.arguments.contains("--enable-codex-reports") {
@@ -90,6 +190,9 @@ final class DaySpoolModel {
                 persistReportSettings()
             }
             reloadReports()
+            scheduleDayAnalyticsReload()
+            scheduleJournalReload(debounce: false)
+            refreshDatabaseStats()
             if ProcessInfo.processInfo.arguments.contains("--generate-last-hour") {
                 generateLastHour()
             }
@@ -102,9 +205,93 @@ final class DaySpoolModel {
         }
     }
 
+    // MARK: - Computed Properties
     var isRecording: Bool { accepted && !paused && store != nil && !testing }
     var filesEnabled: Bool { fileActivitySince != nil }
+    var localCalendar: Calendar { calendar }
+    var isViewingToday: Bool { calendar.isDateInToday(selectedDate) }
+    var canGoNextDay: Bool { !isViewingToday && selectedDate < calendar.startOfDay(for: Date()) }
+    var codexExecutable: URL? { CodexCLI.locate(override: codexPath) }
 
+    var activeQueryKinds: Set<EventKind> {
+        switch activeSection {
+        case .files: [.file]
+        case .timeline: timelineKinds
+        default: timelineKinds
+        }
+    }
+
+    var selectedDayLabel: String {
+        if calendar.isDateInToday(selectedDate) { return "Today" }
+        if calendar.isDateInYesterday(selectedDate) { return "Yesterday" }
+        return selectedDate.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+    }
+
+    // MARK: - Navigation Helpers
+    func goToPreviousDay() {
+        showAllDates = false
+        if let prev = calendar.date(byAdding: .day, value: -1, to: selectedDate) {
+            selectedDate = prev
+        }
+    }
+
+    func goToNextDay() {
+        guard canGoNextDay else { return }
+        showAllDates = false
+        if let next = calendar.date(byAdding: .day, value: 1, to: selectedDate) {
+            let today = calendar.startOfDay(for: Date())
+            selectedDate = min(next, today)
+        }
+    }
+
+    func goToToday() {
+        showAllDates = false
+        selectedDate = calendar.startOfDay(for: Date())
+    }
+
+    func jumpToTimeline(appBundleID: String? = nil, appName: String? = nil, hour: Int? = nil, kinds: Set<EventKind>? = nil) {
+        if let kinds {
+            timelineKinds = kinds
+            timelineMode = .raw
+        } else {
+            timelineMode = .story
+        }
+        selectedAppFilter = appBundleID
+        selectedAppFilterName = appName
+        selectedHourFilter = hour
+        showAllDates = false
+        activeSection = .timeline
+    }
+
+    func toggleTimelineKind(_ kind: EventKind) {
+        if timelineKinds.contains(kind) {
+            if timelineKinds.count > 1 {
+                timelineKinds.remove(kind)
+            }
+        } else {
+            timelineKinds.insert(kind)
+        }
+    }
+
+    func clearTimelineFilters() {
+        search = ""
+        selectedAppFilter = nil
+        selectedAppFilterName = nil
+        selectedHourFilter = nil
+        showAllDates = false
+        timelineKinds = [.activity, .edit, .ocr]
+    }
+
+    func loadMoreEvents() {
+        guard hasMoreEvents, !isLoadingJournal else { return }
+        currentLimit += pageSize
+        scheduleJournalReload(debounce: false, resetLimit: false)
+    }
+
+    func dismissCaptureError() { captureError = nil }
+    func dismissStatusMessage() { statusMessage = nil }
+
+    // MARK: - Capture & Permissions
     func acceptCapture() {
         guard store != nil else { return }
         accepted = true
@@ -116,6 +303,7 @@ final class DaySpoolModel {
     func togglePause() {
         guard accepted else { return }
         paused.toggle()
+        if paused { liveSession = nil }
         applyCaptureSettings()
     }
 
@@ -134,6 +322,18 @@ final class DaySpoolModel {
         refreshPermissions()
     }
 
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func refreshPermissions() {
         accessibilityGranted = AXIsProcessTrusted()
         screenGranted = CGPreflightScreenCaptureAccess()
@@ -150,7 +350,11 @@ final class DaySpoolModel {
         refreshPermissions()
     }
 
-    var codexExecutable: URL? { CodexCLI.locate(override: codexPath) }
+    func excludeApp(bundleID: String) {
+        guard !bundleID.isEmpty, bundleID != "local.files" else { return }
+        excludedApps.insert(bundleID)
+        applyCaptureSettings()
+    }
 
     func setFileActivityEnabled(_ enabled: Bool) {
         guard enabled != filesEnabled else { return }
@@ -161,6 +365,7 @@ final class DaySpoolModel {
         retryReports()
     }
 
+    // MARK: - Codex & Reports
     func setCodexEnabled(_ enabled: Bool) {
         if enabled && !codexEnabled { codexSince = Date() }
         codexEnabled = enabled
@@ -188,7 +393,10 @@ final class DaySpoolModel {
     }
 
     func generateLastHour() {
-        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else { return }
+        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
+            if !codexEnabled { statusMessage = "Enable Codex CLI in Settings to generate reports." }
+            return
+        }
         guard let executable = codexExecutable else {
             statusMessage = "Codex CLI was not found. Choose its executable in Settings."
             return
@@ -203,6 +411,52 @@ final class DaySpoolModel {
         } catch { statusMessage = error.localizedDescription }
     }
 
+    func generateManualDayReport(for date: Date? = nil) {
+        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
+            if !codexEnabled { statusMessage = "Enable Codex CLI in Settings to generate reports." }
+            return
+        }
+        guard let executable = codexExecutable else {
+            statusMessage = "Codex CLI was not found. Choose its executable in Settings."
+            return
+        }
+        let targetDate = date ?? selectedDate
+        guard let interval = calendar.dateInterval(of: .day, for: targetDate) else { return }
+        let now = Date()
+        let end = min(interval.end, Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down)))
+        guard end > interval.start else { return }
+        let period = ReportPeriod(kind: .hour, start: interval.start, end: end, isManual: true)
+        do {
+            try store.enqueue(period)
+            reloadReports()
+            run(.init(period: period, state: .pending, content: nil, nextAttempt: .distantPast),
+                store: store, executable: executable)
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    func regenerateReport(_ report: StoredReport) {
+        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else { return }
+        guard let executable = codexExecutable else {
+            statusMessage = "Codex CLI was not found. Choose its executable in Settings."
+            return
+        }
+        do {
+            try store.resetReport(report.period)
+            reloadReports()
+            run(.init(period: report.period, state: .pending, content: nil, nextAttempt: .distantPast),
+                store: store, executable: executable)
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    func deleteReport(_ report: StoredReport) {
+        if generatingPeriodID == report.period.id { cancelJob() }
+        do {
+            try store?.deleteReport(report.period)
+            reloadReports()
+            refreshDatabaseStats()
+        } catch { statusMessage = error.localizedDescription }
+    }
+
     func retryReports() {
         do { try store?.retryFailed() }
         catch { statusMessage = error.localizedDescription; return }
@@ -212,28 +466,57 @@ final class DaySpoolModel {
         poll()
     }
 
+    // MARK: - Deletion & Inspection
     func delete(_ event: JournalEvent) {
         cancelJob()
-        if !paused {
-            paused = true
-            applyCaptureSettings()
-        }
+        capture?.invalidateSession(ifMatching: event.id)
+        if liveSession?.id == event.id { liveSession = nil }
         do {
             try store?.remove(event)
-            reloadJournal()
+            journal.removeAll { $0.id == event.id || $0.sessionID == event.id }
             reloadReports()
+            scheduleJournalReload(debounce: false, resetLimit: false)
+            scheduleDayAnalyticsReload()
+            refreshDatabaseStats()
+        } catch { captureError = error.localizedDescription }
+    }
+
+    func deleteBlock(_ block: ActivityBlock) {
+        cancelJob()
+        for session in block.sessions {
+            capture?.invalidateSession(ifMatching: session.id)
+            if liveSession?.id == session.id { liveSession = nil }
+        }
+        do {
+            // Removing sessions cascades child edits/OCRs; also remove any orphan items.
+            for session in block.sessions {
+                try store?.remove(session)
+            }
+            let sessionIDs = Set(block.sessions.map(\.id))
+            for item in block.edits + block.ocrs where item.sessionID == nil || !sessionIDs.contains(item.sessionID!) {
+                try store?.remove(item)
+            }
+            reloadReports()
+            scheduleJournalReload(debounce: false, resetLimit: false)
+            scheduleDayAnalyticsReload()
+            refreshDatabaseStats()
         } catch { captureError = error.localizedDescription }
     }
 
     func clearJournal() {
         cancelJob()
         paused = true
+        liveSession = nil
         applyCaptureSettings()
         do {
             try store?.removeAll()
             nextQueueScan = .distantPast
-            reloadJournal()
+            journal = []
+            daySummary = .empty(for: selectedDate)
+            todaySummary = .empty()
+            activeDays = []
             reloadReports()
+            refreshDatabaseStats()
         } catch { captureError = error.localizedDescription }
     }
 
@@ -241,17 +524,175 @@ final class DaySpoolModel {
         ids.compactMap { try? store?.event(id: $0) }
     }
 
-    private func reloadJournal() {
-        do { journal = try store?.recent(search: search, kind: journalKind) ?? [] }
-        catch { captureError = error.localizedDescription }
+    func loadChildEvents(forSessionID sessionID: String) async -> [JournalEvent] {
+        guard let store else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            (try? store.childEvents(forSessionID: sessionID)) ?? []
+        }.value
+    }
+
+    func refreshDatabaseStats() {
+        guard let store else { return }
+        statsTask?.cancel()
+        statsTask = Task { [weak self] in
+            let stats = await Task.detached(priority: .utility) {
+                (try? store.databaseStats()) ?? .empty
+            }.value
+            guard !Task.isCancelled else { return }
+            self?.databaseStats = stats
+        }
+    }
+
+    func revealDataFolder() {
+        if let dir = JournalStore.dataDirectoryURL {
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+        }
+    }
+
+    // MARK: - Async Data Loading
+    private func handleLiveSessionUpdate(_ session: JournalEvent?) {
+        liveSession = session
+        guard let session else { return }
+        if let index = journal.firstIndex(where: { $0.id == session.id }) {
+            journal[index].end = session.end
+        }
+    }
+
+    private func handleStoreMutation() {
+        changeDebounceTask?.cancel()
+        changeDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            if self.isViewingToday || self.showAllDates {
+                self.scheduleJournalReload(debounce: false, resetLimit: false)
+            }
+            self.scheduleDayAnalyticsReload()
+        }
+    }
+
+    private func scheduleJournalReload(debounce: Bool, resetLimit: Bool = true) {
+        guard let store else { return }
+        if resetLimit { currentLimit = pageSize }
+        let interval = currentQueryInterval()
+        let searchQuery = search
+        let section = activeSection
+        let mode = timelineMode
+        let kinds = activeQueryKinds
+        let appFilter = section == .files ? nil : selectedAppFilter
+        let hourFilter = selectedHourFilter
+        let limit = currentLimit
+        let showTrailingIdle = section == .timeline && mode == .story &&
+            isViewingToday && !showAllDates && isRecording &&
+            searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            appFilter == nil && hourFilter == nil
+        let trailingNow: Date? = showTrailingIdle ? Date() : nil
+
+        journalTask?.cancel()
+        isLoadingJournal = true
+        journalTask = Task { [weak self] in
+            if debounce {
+                try? await Task.sleep(for: .milliseconds(220))
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                if section == .timeline && mode == .story {
+                    let storyEvents = try await Task.detached(priority: .userInitiated) {
+                        try store.queryEvents(
+                            in: interval,
+                            search: "",
+                            kinds: [.activity, .edit, .ocr],
+                            bundleID: appFilter,
+                            limit: interval == nil ? 1500 : 3000,
+                            offset: 0
+                        )
+                    }.value
+                    let blocks = await Task.detached(priority: .userInitiated) { () -> [TimelineBlock] in
+                        let built = TimelineStoryBuilder.build(
+                            from: storyEvents,
+                            mergeGap: 60,
+                            idleThreshold: 180,
+                            trailingNow: trailingNow,
+                            newestFirst: true
+                        )
+                        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let filtering = !trimmed.isEmpty || appFilter != nil
+                        if !filtering { return built }
+                        return built.filter { item in
+                            switch item {
+                            case .idle: return false
+                            case .activity(let block): return block.matches(search: trimmed)
+                            }
+                        }
+                    }.value
+                    guard !Task.isCancelled, let self else { return }
+                    self.timelineBlocks = blocks
+                    self.hasMoreEvents = false
+                    self.isLoadingJournal = false
+                } else {
+                    let fetched = try await Task.detached(priority: .userInitiated) {
+                        try store.queryEvents(
+                            in: interval,
+                            search: searchQuery,
+                            kinds: kinds,
+                            bundleID: appFilter,
+                            limit: limit + 1,
+                            offset: 0
+                        )
+                    }.value
+                    guard !Task.isCancelled, let self else { return }
+                    self.hasMoreEvents = fetched.count > limit
+                    self.journal = Array(fetched.prefix(limit))
+                    self.isLoadingJournal = false
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.captureError = error.localizedDescription
+                self.isLoadingJournal = false
+            }
+        }
+    }
+
+    private func currentQueryInterval() -> DateInterval? {
+        if showAllDates { return nil }
+        if let hour = selectedHourFilter,
+           let hourStart = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: selectedDate),
+           let hourInterval = calendar.dateInterval(of: .hour, for: hourStart) {
+            return hourInterval
+        }
+        return calendar.dateInterval(of: .day, for: selectedDate)
+    }
+
+    private func scheduleDayAnalyticsReload() {
+        guard let store else { return }
+        let date = selectedDate
+        let today = calendar.startOfDay(for: Date())
+        let cal = calendar
+        let viewingToday = cal.isDate(date, inSameDayAs: today)
+
+        summaryTask?.cancel()
+        isLoadingSummary = true
+        summaryTask = Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> (DaySummary, DaySummary, [Date]) in
+                let selectedSum = (try? store.daySummary(for: date, calendar: cal)) ?? .empty(for: date)
+                let todaySum = viewingToday ? selectedSum : ((try? store.daySummary(for: today, calendar: cal)) ?? .empty(for: today))
+                let days = (try? store.activeDays(calendar: cal, limit: 120)) ?? []
+                return (selectedSum, todaySum, days)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.daySummary = result.0
+            self.todaySummary = result.1
+            self.activeDays = result.2
+            self.isLoadingSummary = false
+        }
     }
 
     private func reloadReports() {
         do {
             let cutoff = codexSince ?? .distantPast
             reportList = try store?.reports().filter { $0.period.isManual || $0.state == .ready || $0.period.end > cutoff } ?? []
+        } catch {
+            statusMessage = error.localizedDescription
         }
-        catch { statusMessage = error.localizedDescription }
     }
 
     private func cancelJob() {
@@ -289,13 +730,16 @@ final class DaySpoolModel {
         let id = UUID()
         jobID = id
         generating = true
+        generatingPeriodID = report.period.id
         job = Task { [weak self] in
             defer {
                 if let self, self.jobID == id {
                     self.job = nil
                     self.jobID = nil
                     self.generating = false
+                    self.generatingPeriodID = nil
                     self.reloadReports()
+                    self.refreshDatabaseStats()
                 }
             }
             do {

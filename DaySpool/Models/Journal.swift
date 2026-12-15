@@ -1,28 +1,39 @@
 import Foundation
 
-enum EventKind: String, Codable {
+enum EventKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case activity, edit, ocr, file
+
+    var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .activity: "App activity"
-        case .edit: "Text edit"
-        case .ocr: "Screen text"
-        case .file: "File activity"
+        case .activity: "App Activity"
+        case .edit: "Text Edit"
+        case .ocr: "Screen Text"
+        case .file: "File Activity"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .activity: "Apps"
+        case .edit: "Text"
+        case .ocr: "OCR"
+        case .file: "Files"
         }
     }
 
     var icon: String {
         switch self {
-        case .activity: "app"
+        case .activity: "macwindow"
         case .edit: "character.cursor.ibeam"
         case .ocr: "text.viewfinder"
-        case .file: "doc"
+        case .file: "doc.badge.clock"
         }
     }
 }
 
-struct JournalEvent: Identifiable, Equatable {
+struct JournalEvent: Identifiable, Equatable, Sendable {
     let id: String
     let kind: EventKind
     let start: Date
@@ -45,6 +56,65 @@ struct JournalEvent: Identifiable, Equatable {
         self.body = body
         self.sessionID = sessionID
     }
+
+    var duration: TimeInterval {
+        max(0, end.timeIntervalSince(start))
+    }
+}
+
+struct AppUsageSummary: Identifiable, Equatable, Sendable {
+    let bundleID: String
+    let appName: String
+    let duration: TimeInterval
+    let sessionCount: Int
+
+    var id: String { bundleID.isEmpty ? appName : bundleID }
+}
+
+struct HourlyActivityBucket: Identifiable, Equatable, Sendable {
+    let hour: Int
+    let activeSeconds: TimeInterval
+    let topAppName: String?
+    let topBundleID: String?
+
+    var id: Int { hour }
+    var activeMinutes: Double { activeSeconds / 60.0 }
+}
+
+struct DaySummary: Equatable, Sendable {
+    let dayStart: Date
+    let totalActiveSeconds: TimeInterval
+    let appUsage: [AppUsageSummary]
+    let hourlyActivity: [HourlyActivityBucket]
+    let counts: [EventKind: Int]
+
+    static func empty(for dayStart: Date = Date()) -> DaySummary {
+        DaySummary(
+            dayStart: dayStart,
+            totalActiveSeconds: 0,
+            appUsage: [],
+            hourlyActivity: (0..<24).map { HourlyActivityBucket(hour: $0, activeSeconds: 0, topAppName: nil, topBundleID: nil) },
+            counts: [:]
+        )
+    }
+
+    var activityCount: Int { counts[.activity] ?? 0 }
+    var editCount: Int { counts[.edit] ?? 0 }
+    var ocrCount: Int { counts[.ocr] ?? 0 }
+    var fileCount: Int { counts[.file] ?? 0 }
+    var totalEventCount: Int { counts.values.reduce(0, +) }
+}
+
+struct DatabaseStats: Equatable, Sendable {
+    let counts: [EventKind: Int]
+    let totalReports: Int
+    let readyReports: Int
+    let fileSizeBytes: Int64
+    let filePath: String?
+
+    static let empty = DatabaseStats(counts: [:], totalReports: 0, readyReports: 0, fileSizeBytes: 0, filePath: nil)
+
+    var totalEvents: Int { counts.values.reduce(0, +) }
 }
 
 enum TextEdit {
@@ -55,7 +125,190 @@ enum TextEdit {
         let oldTail = old.dropFirst(prefix), newTail = new.dropFirst(prefix)
         let suffix = zip(oldTail.reversed(), newTail.reversed()).prefix(while: { $0 == $1 }).count
         let change = newTail.dropLast(suffix)
-        return change.isEmpty ? nil : String(change.prefix(4_000))
+        return change.isEmpty ? nil : String(change.prefix(8_000))
+    }
+}
+
+/// Tracks continuous edits in a single focused text control so long sentences,
+/// IME compositions (e.g. Chinese Pinyin), and corrections update one cohesive
+/// record in-place instead of being chopped mid-word.
+struct TextDraftBuffer {
+    enum Action: Equatable {
+        case none
+        case upsert(existingID: String?, body: String, at: Date, finalized: Bool)
+    }
+
+    private(set) var baseline: String = ""
+    private(set) var lastSeen: String = ""
+    private(set) var lastRaw: String = ""
+    private(set) var lastEdit: Date?
+    private(set) var lastCommit: Date?
+    private(set) var lastCommittedBody: String?
+    var activeEditID: String?
+
+    private let pauseCommitInterval: TimeInterval
+    private let imeGraceInterval: TimeInterval
+    private let checkpointInterval: TimeInterval
+    private let sessionSplitInterval: TimeInterval
+
+    init(pauseCommitInterval: TimeInterval = 2.5,
+         imeGraceInterval: TimeInterval = 4.5,
+         checkpointInterval: TimeInterval = 15.0,
+         sessionSplitInterval: TimeInterval = 60.0) {
+        self.pauseCommitInterval = pauseCommitInterval
+        self.imeGraceInterval = imeGraceInterval
+        self.checkpointInterval = checkpointInterval
+        self.sessionSplitInterval = sessionSplitInterval
+    }
+
+    mutating func reset(to text: String) {
+        baseline = text
+        lastSeen = text
+        lastRaw = text
+        lastEdit = nil
+        lastCommit = nil
+        lastCommittedBody = nil
+        activeEditID = nil
+    }
+
+    /// Returns true when the draft has content (either uncommitted or already linked to an active DB row).
+    var hasActiveContent: Bool {
+        activeEditID != nil || (lastEdit != nil && lastSeen != baseline)
+    }
+
+    /// Returns true when `newText` looks like a continuation of the active draft
+    /// (for example when Electron/Chromium re-creates an AXUIElement mid-sentence,
+    /// or when the user copies text from elsewhere and pastes it back into the same draft).
+    func isContinuation(of newText: String) -> Bool {
+        let prev = lastSeen.trimmingCharacters(in: .whitespacesAndNewlines)
+        let curr = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prev.isEmpty, !curr.isEmpty else { return false }
+        if curr.hasPrefix(prev) || prev.hasPrefix(curr) { return true }
+        let shared = zip(prev, curr).prefix(while: { $0 == $1 }).count
+        return shared >= 4
+    }
+
+    /// Detects cancelled pure-lowercase ASCII Pinyin stubs cleared via Escape/Backspace
+    /// (e.g. "buchu", "haole", "gangcai", "women", "woxianza") without pressing Return.
+    static func looksLikeCancelledPinyinStub(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, trimmed.count <= 12 else { return false }
+        return trimmed.allSatisfy { $0.isASCII && $0.isLowercase }
+    }
+
+    /// Defense-in-depth for Electron/web editors that don't expose AXMarkedTextRange:
+    /// detects trailing lowercase Pinyin fragments immediately after Chinese characters
+    /// (e.g. "让用户能yi mu", "没有c", "换成 bwo").
+    static func looksLikePendingIME(_ text: String) -> Bool {
+        guard let last = text.last, last.isASCII && last.isLowercase else { return false }
+        var asciiTail = 0
+        var idx = text.endIndex
+        while idx > text.startIndex {
+            let prev = text.index(before: idx)
+            let ch = text[prev]
+            if ch.isASCII && (ch.isLowercase || ch == " " || ch == "'") {
+                asciiTail += 1
+                if asciiTail > 16 { return false }
+                idx = prev
+            } else {
+                // Trigger only if the trailing lowercase ASCII immediately follows a CJK ideograph.
+                return ch.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            }
+        }
+        return false
+    }
+
+    mutating func observe(text: String, rawText: String? = nil, now: Date, isComposing: Bool, sentTrigger: Bool = false) -> Action {
+        let raw = rawText ?? text
+        let trimmedNew = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrev = lastSeen.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRawPrev = lastRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Detect chat/form submission where a non-trivial input clears to "" or "\n" (Lexical/ProseMirror) in one step.
+        if trimmedNew.isEmpty && (!trimmedPrev.isEmpty || !trimmedRawPrev.isEmpty) {
+            // If user accepted the #1 CJK inline candidate and immediately pressed Enter before AX cleared marked text,
+            // recover the clean CJK suffix from lastRaw (while never recovering trailing ASCII Pinyin).
+            let bestFinal: String
+            if lastRaw.count > lastSeen.count,
+               lastRaw.hasPrefix(lastSeen),
+               !Self.looksLikePendingIME(lastRaw) {
+                bestFinal = lastRaw
+            } else {
+                bestFinal = lastSeen
+            }
+            let trimmedFinal = bestFinal.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hadDraft = activeEditID != nil
+            let isCancelledPinyin = !sentTrigger && !hadDraft && Self.looksLikeCancelledPinyinStub(trimmedFinal)
+            let shouldCommitFinal = trimmedFinal.count >= 2 && bestFinal != baseline && !isCancelledPinyin
+            let result: Action
+            if shouldCommitFinal {
+                result = buildUpsert(targetText: bestFinal, at: lastEdit ?? now, finalized: true)
+            } else {
+                result = .none
+            }
+            if shouldCommitFinal || hadDraft || isCancelledPinyin {
+                reset(to: text)
+                return result
+            }
+            // Single character backspaced to empty: stay on current clean baseline.
+            lastSeen = text
+            lastRaw = raw
+            lastEdit = nil
+            return .none
+        }
+
+        lastRaw = raw
+        let suspectedIME = isComposing || Self.looksLikePendingIME(text)
+
+        if text != lastSeen {
+            lastSeen = text
+            lastEdit = now
+            // Never slice mid-IME-composition; otherwise checkpoint periodically in-place.
+            if !suspectedIME, let lastCommit, now.timeIntervalSince(lastCommit) >= checkpointInterval {
+                return buildUpsert(targetText: lastSeen, at: now, finalized: false)
+            }
+            if !suspectedIME, lastCommit == nil, activeEditID == nil {
+                // Record start of this editing burst so checkpoint can fire after checkpointInterval.
+                lastCommit = now
+            }
+            return .none
+        }
+
+        // Text unchanged since last poll: check pause / session-split timers.
+        guard let editTime = lastEdit else { return .none }
+        let idle = now.timeIntervalSince(editTime)
+
+        if idle >= sessionSplitInterval && !isComposing {
+            let result = buildUpsert(targetText: lastSeen, at: editTime, finalized: true)
+            reset(to: lastSeen)
+            return result
+        }
+
+        let requiredPause = Self.looksLikePendingIME(lastSeen) ? max(pauseCommitInterval, imeGraceInterval) : pauseCommitInterval
+        if idle >= requiredPause && !isComposing {
+            return buildUpsert(targetText: lastSeen, at: editTime, finalized: false)
+        }
+
+        return .none
+    }
+
+    mutating func finalize(now: Date) -> Action {
+        let result = lastEdit != nil ? buildUpsert(targetText: lastSeen, at: lastEdit ?? now, finalized: true) : .none
+        reset(to: lastSeen)
+        return result
+    }
+
+    private mutating func buildUpsert(targetText: String, at date: Date, finalized: Bool) -> Action {
+        guard let added = TextEdit.inserted(from: baseline, to: targetText),
+              !added.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .none
+        }
+        if added == lastCommittedBody, activeEditID != nil {
+            return .none
+        }
+        lastCommittedBody = added
+        lastCommit = date
+        return .upsert(existingID: activeEditID, body: added, at: date, finalized: finalized)
     }
 }
 
