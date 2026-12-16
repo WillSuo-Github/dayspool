@@ -245,9 +245,10 @@ enum ReportPromptBuilder {
             \(depthGuidance)
 
             Strict grounding rules:
+            - Pay close attention to timestamps across the period: LATER evidence supersedes earlier status. If a task was waiting or in progress earlier (e.g. 11:00) and later evidence (e.g. afternoon Slack confirmation like "都完事了", merged PR, or completion output) shows it finished or was handed off, mark it `completed` and report the final outcome rather than repeating an outdated morning blocker.
             - Opening an app, file, or issue shows observation (`observed`); it does not prove completion.
             - A file change can come from a background process. Never infer user authorship or completion from a file change alone.
-            - Mark `completed` only when evidence clearly shows completion/merge/shipping.
+            - Mark `completed` when evidence shows clear completion, merge, deployment, handoff, or user confirmation.
             - Never reproduce secret values, tokens, or long raw quotations.
             - Copy `evidenceIDs` EXACTLY from the input records that support each item (at least 1 valid ID per item).
             - If nothing is supported, return empty `items`, empty `nextSteps`, and empty `headline`/`overview`.

@@ -66,7 +66,7 @@ struct ReportGenerator {
             evidence = try directEventInputs(start: evidenceStart, end: period.end, kind: period.kind, filesSince: filesSince)
         }
 
-        let budgetLimit = period.kind == .hour ? 16_000 : 26_000
+        let budgetLimit = period.kind == .hour ? 48_000 : 80_000
         var budget = budgetLimit
         var selected: [ReportInput] = []
         for input in evidence {
@@ -110,7 +110,7 @@ struct ReportGenerator {
             let context = Self.redact(event.window.isEmpty ? event.appName : "\(event.appName) / \(event.window)")
             let duration = event.kind == .activity ? " · \(max(0, Int(finish.timeIntervalSince(begin))))s" : ""
             let bodyText = event.structuredOCR?.reportSummaryText ?? event.body
-            let excerpt = Self.redact(bodyText).prefix(900)
+            let excerpt = Self.redact(bodyText)
             let detail = excerpt.isEmpty
                 ? "\(begin.formatted(date: .omitted, time: .shortened)) · \(event.kind.rawValue) · \(context)\(duration)"
                 : "\(begin.formatted(date: .omitted, time: .shortened)) · \(event.kind.rawValue) · \(context)\(duration)\n\(excerpt)"

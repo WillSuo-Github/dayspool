@@ -460,6 +460,25 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(evidenceModern.structuredOCR, structured)
     }
 
+    func testEvidencePrioritizesEditsAndPreservesBusyBurst() throws {
+        let store = try JournalStore(path: ":memory:")
+        let start = Date(timeIntervalSince1970: 3600)
+        var burst: [JournalEvent] = []
+        for i in 0..<8 {
+            burst.append(JournalEvent(id: "e-\(i)", kind: .edit, start: start.addingTimeInterval(Double(i * 10)),
+                                      bundleID: "com.tinyspeck.slackmacgap", appName: "Slack", body: "msg \(i)"))
+            burst.append(JournalEvent(id: "a-\(i)", kind: .activity, start: start.addingTimeInterval(Double(i * 10)),
+                                      end: start.addingTimeInterval(Double(i * 10 + 5)),
+                                      bundleID: "com.tinyspeck.slackmacgap", appName: "Slack"))
+        }
+        try store.insertBatch(burst)
+        let period = ReportPeriod(kind: .hour, start: start, end: start.addingTimeInterval(3600))
+        let sampled = try store.evidence(for: period)
+        let editIDs = sampled.filter { $0.kind == .edit }.map(\.id)
+        XCTAssertEqual(editIDs.count, 8)
+        XCTAssertEqual(sampled.first?.kind, .edit)
+    }
+
     private var utcCalendar: Calendar {
         var calendar = Calendar(identifier: .iso8601)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!

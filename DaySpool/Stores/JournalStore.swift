@@ -383,17 +383,30 @@ final class JournalStore: @unchecked Sendable {
     }
 
     func evidence(for period: ReportPeriod, filesSince: Date? = nil) throws -> [JournalEvent] {
-        // Keep a sample from each ten-minute slice, even during high-frequency editing.
+        // Prioritize user-typed text edits (up to 12 per 10-min slice) and screen OCR
+        // ahead of high-volume window switches and filesystem notifications so completion
+        // signals are never crowded out of the report budget.
         try query("""
             WITH candidates AS (
                 SELECT *, ROW_NUMBER() OVER (
                     PARTITION BY kind, CAST((MAX(start, ?) - ?) / 600 AS INTEGER)
                     ORDER BY start DESC
-                ) AS position
+                ) AS position,
+                CASE kind
+                    WHEN 'edit' THEN 0
+                    WHEN 'ocr' THEN 1
+                    WHEN 'activity' THEN 2
+                    ELSE 3
+                END AS priority
                 FROM events WHERE start < ? AND (start >= ? OR end > ?) AND (kind != 'file' OR start >= ?)
             )
             SELECT id, kind, start, end, bundle, app, window, body, session, meta, device_id, device_name
-            FROM candidates WHERE position <= 4 ORDER BY position, start
+            FROM candidates
+            WHERE (kind = 'edit' AND position <= 12)
+               OR (kind = 'ocr' AND position <= 4)
+               OR (kind = 'activity' AND position <= 4)
+               OR (kind = 'file' AND position <= 2)
+            ORDER BY priority, position, start DESC
             """, [period.start, period.start, period.end, period.start, period.start, filesSince], row: Self.event)
     }
 

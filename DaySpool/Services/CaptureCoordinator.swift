@@ -198,7 +198,7 @@ final class CaptureCoordinator {
         }
         if options.ocrEnabled, now >= nextOCR, ocrTask == nil, focus.canCaptureWindow,
            let target = focus.window, CGPreflightScreenCaptureAccess() {
-            nextOCR = now.addingTimeInterval(30)
+            nextOCR = now.addingTimeInterval(15)
             scheduleOCR(session: session, pid: app.processIdentifier, target: target, at: now)
         }
     }
