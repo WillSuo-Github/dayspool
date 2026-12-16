@@ -107,12 +107,12 @@ struct JournalView: View {
                 }
 
                 Section("AI Reports") {
-                    ForEach(ReportKind.allCases) { kind in
+                    ForEach(ReportKind.activeCases) { kind in
                         let readyCount = model.reportList.filter { $0.period.kind == kind && $0.state == .ready }.count
                         sidebarRow(
                             .reports(kind),
                             title: kind.title,
-                            icon: kind == .hour ? "clock" : kind == .day ? "sun.max" : "calendar",
+                            icon: kind == .day ? "sun.max" : "calendar",
                             badge: readyCount > 0 ? readyCount : nil
                         )
                     }

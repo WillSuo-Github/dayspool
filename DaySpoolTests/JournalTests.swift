@@ -21,8 +21,8 @@ final class JournalTests: XCTestCase {
         try store.insert(event)
         try store.enqueueClosed(now: now, calendar: cal)
         try store.enqueueClosed(now: now.addingTimeInterval(10), calendar: cal)
-        XCTAssertEqual(try store.reports().count, 3)
-        for kind in ReportKind.allCases {
+        XCTAssertEqual(try store.reports().count, 2)
+        for kind in ReportKind.activeCases {
             let job = try XCTUnwrap(store.due(now: now))
             XCTAssertEqual(job.period.kind, kind)
             try store.save(.init(items: []), for: job.period)
@@ -32,18 +32,20 @@ final class JournalTests: XCTestCase {
 
     func testScheduledReportsSkipOldAndManualPeriods() throws {
         let store = try JournalStore(path: ":memory:")
-        let old = ReportPeriod(kind: .hour, start: date("2026-11-09T08:00:00Z"), end: date("2026-11-09T09:00:00Z"))
-        let next = ReportPeriod(kind: .hour, start: old.end, end: date("2026-11-09T10:00:00Z"))
-        let manual = ReportPeriod(kind: .hour, start: date("2026-11-09T08:30:00Z"),
-                                  end: date("2026-11-09T09:30:00Z"), isManual: true)
-        let day = ReportPeriod(kind: .day, start: date("2026-11-09T00:00:00Z"), end: date("2026-11-10T00:00:00Z"))
-        let cutoff = date("2026-11-09T09:30:00Z")
-        try [old, next, manual, day].forEach(store.enqueue)
-        XCTAssertEqual(try store.due(now: day.end, after: cutoff)?.period, next)
-        try store.save(.init(items: []), for: next)
-        XCTAssertEqual(try store.due(now: day.end, after: cutoff)?.period, day)
-        XCTAssertEqual(try store.reports(kind: .hour, inside: day, after: cutoff).map(\.period), [next])
-        XCTAssertEqual(try store.reports(kind: .hour).filter { $0.period.isManual }.map(\.period), [manual])
+        let legacyHour = ReportPeriod(kind: .hour, start: date("2026-11-10T08:00:00Z"), end: date("2026-11-10T09:00:00Z"))
+        let oldDay = ReportPeriod(kind: .day, start: date("2026-11-09T00:00:00Z"), end: date("2026-11-10T00:00:00Z"))
+        let nextDay = ReportPeriod(kind: .day, start: date("2026-11-10T00:00:00Z"), end: date("2026-11-11T00:00:00Z"))
+        let manualDay = ReportPeriod(kind: .day, start: date("2026-11-10T00:00:00Z"),
+                                     end: date("2026-11-10T18:00:00Z"), isManual: true)
+        let week = ReportPeriod(kind: .week, start: date("2026-11-09T00:00:00Z"), end: date("2026-11-16T00:00:00Z"))
+        let cutoff = date("2026-11-10T12:00:00Z")
+        try [legacyHour, oldDay, nextDay, manualDay, week].forEach(store.enqueue)
+        // Legacy `.hour`, pre-cutoff `oldDay`, and manual periods are skipped; `nextDay` runs before `week`.
+        XCTAssertEqual(try store.due(now: week.end, after: cutoff)?.period, nextDay)
+        try store.save(.init(items: []), for: nextDay)
+        XCTAssertEqual(try store.due(now: week.end, after: cutoff)?.period, week)
+        XCTAssertEqual(try store.reports(kind: .day, inside: week, after: cutoff).map(\.period), [nextDay])
+        XCTAssertEqual(try store.reports(kind: .day).filter { $0.period.isManual }.map(\.period), [manualDay])
     }
 
     func testDeleteRemovesChildAndInvalidatesAllDerivedReports() throws {
@@ -64,7 +66,7 @@ final class JournalTests: XCTestCase {
         XCTAssertNil(try store.event(id: typed.id))
         XCTAssertEqual(try store.recent().map(\.id), [second.id])
         let invalidated = try store.reports()
-        XCTAssertEqual(invalidated.count, 3)
+        XCTAssertEqual(invalidated.count, 2)
         XCTAssertTrue(invalidated.allSatisfy { $0.state == .pending && $0.content == nil })
     }
 

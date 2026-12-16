@@ -9,17 +9,22 @@ struct ReportInput: Encodable, Sendable {
 }
 
 struct ReportGenerator {
+    static let defaultBudgetBytes = 500 * 1024
+
     private let store: JournalStore
     private let client: any ReportSummarizingClient
+    private let budgetBytes: Int
 
-    init(store: JournalStore, client: any ReportSummarizingClient) {
+    init(store: JournalStore, client: any ReportSummarizingClient, budgetBytes: Int = ReportGenerator.defaultBudgetBytes) {
         self.store = store
         self.client = client
+        self.budgetBytes = budgetBytes
     }
 
-    init(store: JournalStore, client: CodexCLI) {
+    init(store: JournalStore, client: CodexCLI, budgetBytes: Int = ReportGenerator.defaultBudgetBytes) {
         self.store = store
         self.client = client
+        self.budgetBytes = budgetBytes
     }
 
     @MainActor
@@ -28,7 +33,8 @@ struct ReportGenerator {
         let evidenceStart = max(period.start, cutoff)
         guard evidenceStart < period.end else { return ReportContent(items: []) }
 
-        var evidence: [ReportInput] = []
+        let evidence: [ReportInput]
+        var deduplicatedOCRCount = 0
 
         if let dependency = period.kind.dependency {
             let children = try store.reports(kind: dependency, inside: period, after: cutoff)
@@ -37,45 +43,72 @@ struct ReportGenerator {
                 if content.includesFileEvidence == true {
                     guard let filesSince, let previous = content.fileActivitySince, previous >= filesSince else { return [] }
                 }
-                return content.items.map { item in
+                var entries: [ReportInput] = []
+                for item in content.items {
                     var line = "[\(child.period.label)] \(item.status.rawValue) · \(item.project): \(item.update)"
                     if let details = item.details, !details.isEmpty {
-                        line += "\n  - " + details.prefix(4).joined(separator: "\n  - ")
+                        line += "\n  - " + details.prefix(6).joined(separator: "\n  - ")
                     }
-                    return ReportInput(
+                    entries.append(ReportInput(
                         detail: line,
-                        evidenceIDs: Array(item.evidenceIDs.prefix(6)),
+                        evidenceIDs: Array(item.evidenceIDs.prefix(8)),
                         includesFileEvidence: content.includesFileEvidence == true
-                    )
+                    ))
                 }
+                return entries
             }
-            // Give each hour/day a fair round-robin turn before adding deeper items.
-            evidence = (0..<10).flatMap { index in
+            // Round-robin across child days so every day in the week is represented fairly.
+            evidence = (0..<15).flatMap { index in
                 byChild.compactMap { $0.indices.contains(index) ? $0[index] : nil }
             }
-
-            // For daily reports (especially manual mid-day runs or sparse hourly summaries),
-            // enrich with direct high-signal text edits & top sessions from that day.
-            if period.kind == .day {
-                let existingIDs = Set(evidence.flatMap(\.evidenceIDs))
-                let direct = try directEventInputs(start: evidenceStart, end: period.end, kind: period.kind, filesSince: filesSince)
-                    .filter { input in !input.evidenceIDs.allSatisfy(existingIDs.contains) }
-                evidence.append(contentsOf: direct)
-            }
         } else {
-            evidence = try directEventInputs(start: evidenceStart, end: period.end, kind: period.kind, filesSince: filesSince)
+            let (inputs, deduped) = try directEventInputs(start: evidenceStart, end: period.end, kind: period.kind, filesSince: filesSince)
+            evidence = inputs
+            deduplicatedOCRCount = deduped
         }
 
-        let budgetLimit = period.kind == .hour ? 48_000 : 80_000
-        var budget = budgetLimit
+        var remaining = budgetBytes
+        var usedBytes = 0
+        var totalCandidateBytes = 0
         var selected: [ReportInput] = []
+        var omittedCount = 0
+
         for input in evidence {
             let cost = input.detail.utf8.count + input.evidenceIDs.reduce(0) { $0 + $1.utf8.count } + 42
-            guard cost <= budget else { continue }
-            budget -= cost
-            selected.append(input)
+            totalCandidateBytes += cost
+            if cost <= remaining {
+                remaining -= cost
+                usedBytes += cost
+                selected.append(input)
+            } else {
+                omittedCount += 1
+            }
         }
-        guard !selected.isEmpty else { return ReportContent(items: []) }
+        guard !selected.isEmpty else {
+            if omittedCount > 0 {
+                return ReportContent(
+                    items: [],
+                    budgetStats: ReportContent.BudgetStats(
+                        budgetBytes: budgetBytes,
+                        usedBytes: 0,
+                        totalCandidateBytes: totalCandidateBytes,
+                        includedCount: 0,
+                        omittedCount: omittedCount,
+                        deduplicatedOCRCount: deduplicatedOCRCount
+                    )
+                )
+            }
+            return ReportContent(items: [])
+        }
+
+        let budgetStats = ReportContent.BudgetStats(
+            budgetBytes: budgetBytes,
+            usedBytes: usedBytes,
+            totalCandidateBytes: totalCandidateBytes,
+            includedCount: selected.count,
+            omittedCount: omittedCount,
+            deduplicatedOCRCount: deduplicatedOCRCount
+        )
 
         let snapshot = buildTimeSnapshot(start: evidenceStart, end: period.end)
         let timeContext = formatTimeContext(snapshot)
@@ -88,15 +121,18 @@ struct ReportGenerator {
             overview: validated.overview,
             nextSteps: validated.nextSteps,
             timeSnapshot: snapshot,
+            budgetStats: budgetStats,
             providerLabel: client.displayName,
             includesFileEvidence: containsFiles,
             fileActivitySince: containsFiles ? filesSince : nil
         )
     }
 
-    private func directEventInputs(start: Date, end: Date, kind: ReportKind, filesSince: Date?) throws -> [ReportInput] {
+    private func directEventInputs(start: Date, end: Date, kind: ReportKind, filesSince: Date?) throws -> ([ReportInput], Int) {
         let range = ReportPeriod(kind: kind, start: start, end: end)
-        return try store.evidence(for: range, filesSince: filesSince).compactMap { event in
+        let rawEvents = try store.evidence(for: range, filesSince: filesSince)
+        let (events, dedupedOCR) = Self.deduplicateOverlappingOCR(rawEvents)
+        let inputs: [ReportInput] = events.compactMap { event in
             let begin = max(event.start, start)
             let finish = min(event.end, end)
             if event.kind == .file {
@@ -116,6 +152,41 @@ struct ReportGenerator {
                 : "\(begin.formatted(date: .omitted, time: .shortened)) · \(event.kind.rawValue) · \(context)\(duration)\n\(excerpt)"
             return ReportInput(detail: detail, evidenceIDs: [event.id])
         }
+        return (inputs, dedupedOCR)
+    }
+
+    /// Removes earlier OCR snapshots from the same app + window when a later snapshot
+    /// retains >= 70% of the same non-empty lines (e.g. a chat thread scrolling a few lines).
+    /// Preserves the caller's priority ordering on the surviving events.
+    static func deduplicateOverlappingOCR(_ events: [JournalEvent]) -> ([JournalEvent], Int) {
+        let ocrsChronological = events.filter { $0.kind == .ocr }.sorted { $0.start < $1.start }
+        guard ocrsChronological.count > 1 else { return (events, 0) }
+
+        var lastKeptByWindow: [String: (id: String, lines: Set<String>)] = [:]
+        var droppedIDs = Set<String>()
+
+        for ocr in ocrsChronological {
+            let key = "\(ocr.bundleID)|\(ocr.window)"
+            let text = ocr.structuredOCR?.reportSummaryText ?? ocr.body
+            let lines = Set(
+                text.components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.count >= 4 }
+            )
+            guard !lines.isEmpty else { continue }
+            if let prev = lastKeptByWindow[key], !prev.lines.isEmpty {
+                let shared = prev.lines.intersection(lines).count
+                let overlap = Double(shared) / Double(min(prev.lines.count, lines.count))
+                if overlap >= 0.70 {
+                    // Supersede the earlier near-duplicate snapshot with the newer one.
+                    droppedIDs.insert(prev.id)
+                }
+            }
+            lastKeptByWindow[key] = (ocr.id, lines)
+        }
+
+        guard !droppedIDs.isEmpty else { return (events, 0) }
+        return (events.filter { !droppedIDs.contains($0.id) }, droppedIDs.count)
     }
 
     private func buildTimeSnapshot(start: Date, end: Date) -> ReportContent.TimeSnapshot? {

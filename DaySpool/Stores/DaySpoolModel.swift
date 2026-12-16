@@ -236,8 +236,8 @@ final class DaySpoolModel {
             scheduleDayAnalyticsReload()
             scheduleJournalReload(debounce: false)
             refreshDatabaseStats()
-            if ProcessInfo.processInfo.arguments.contains("--generate-last-hour") {
-                generateLastHour()
+            if ProcessInfo.processInfo.arguments.contains("--generate-today") {
+                generateManualDayReport(for: Date())
             }
             watch = Task { [weak self] in
                 while !Task.isCancelled {
@@ -608,7 +608,7 @@ final class DaySpoolModel {
             defer { self?.testingProvider = false }
             let probe = ReportInput(detail: "10:00 · activity · DaySpool / Connection Test · 60s", evidenceIDs: ["probe-1"])
             do {
-                _ = try await client.summarize(kind: .hour, input: [probe], language: "English", timeContext: "Total active time: 1m")
+                _ = try await client.summarize(kind: .day, input: [probe], language: "English", timeContext: "Total active time: 1m")
                 self?.providerTestSuccess = true
                 self?.providerTestMessage = "\(client.displayName) connected and returned valid structured JSON."
             } catch {
@@ -1115,7 +1115,10 @@ final class DaySpoolModel {
     private func reloadReports() {
         do {
             let cutoff = codexSince ?? .distantPast
-            reportList = try store?.reports().filter { $0.period.isManual || $0.state == .ready || $0.period.end > cutoff } ?? []
+            reportList = try store?.reports().filter {
+                ReportKind.activeCases.contains($0.period.kind) &&
+                    ($0.period.isManual || $0.state == .ready || $0.period.end > cutoff)
+            } ?? []
         } catch {
             statusMessage = error.localizedDescription
         }

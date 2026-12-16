@@ -455,9 +455,18 @@ struct OverviewView: View {
                 }
 
                 if let preferred, let content = preferred.content, !content.items.isEmpty {
-                    Text(preferred.period.label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Text(preferred.period.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let stats = content.budgetStats, stats.wasTruncated {
+                            StatusPill(
+                                text: "Over \(max(1, stats.budgetBytes / 1024)) KB Budget · May Omit Info",
+                                icon: "exclamationmark.triangle.fill",
+                                tint: .orange
+                            )
+                        }
+                    }
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(Array(content.items.prefix(5).enumerated()), id: \.offset) { _, item in
                             VStack(alignment: .leading, spacing: 4) {
@@ -481,7 +490,7 @@ struct OverviewView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(model.codexEnabled
                              ? "No AI summary generated for this day yet."
-                             : "Enable an AI provider (Codex CLI, Claude CLI, OpenAI, Anthropic, Gemini, or local Ollama) in Settings to generate rich hourly, daily, and weekly reports.")
+                             : "Enable an AI provider (Codex CLI, Claude CLI, agy CLI, OpenAI, Anthropic, Gemini, or local Ollama) in Settings to generate rich daily and weekly reports.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
 

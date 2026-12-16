@@ -272,22 +272,26 @@ struct PreferencesView: View {
 
                 HStack(spacing: 10) {
                     Button {
-                        model.generateLastHour()
+                        model.generateManualDayReport(for: Date())
                     } label: {
-                        Label("Generate Last Hour", systemImage: "sparkles")
+                        Label("Summarize Today", systemImage: "sun.max")
                     }
                     .disabled(!model.codexEnabled || model.generating || !model.isProviderReady)
 
                     Button {
-                        model.generateManualDayReport()
+                        model.generateManualWeekReport(for: Date())
                     } label: {
-                        Label("Summarize Selected Day", systemImage: "sun.max")
+                        Label("Summarize This Week", systemImage: "calendar")
                     }
                     .disabled(!model.codexEnabled || model.generating || !model.isProviderReady)
 
                     Button("Retry Pending", action: model.retryReports)
                         .disabled(!model.codexEnabled || model.generating || !model.isProviderReady)
                 }
+
+                Text("Daily summaries synthesize full-day activity directly with a 500 KB evidence budget and warn if anything is omitted. Weekly summaries synthesize your Daily reports.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

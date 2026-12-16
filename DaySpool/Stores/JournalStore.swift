@@ -383,9 +383,8 @@ final class JournalStore: @unchecked Sendable {
     }
 
     func evidence(for period: ReportPeriod, filesSince: Date? = nil) throws -> [JournalEvent] {
-        // Prioritize user-typed text edits (up to 12 per 10-min slice) and screen OCR
-        // ahead of high-volume window switches and filesystem notifications so completion
-        // signals are never crowded out of the report budget.
+        // Keep all user-typed text edits and generous OCR/activity/file slices,
+        // prioritizing edits -> OCR -> activity -> files so completion signals are never dropped.
         try query("""
             WITH candidates AS (
                 SELECT *, ROW_NUMBER() OVER (
@@ -402,8 +401,8 @@ final class JournalStore: @unchecked Sendable {
             )
             SELECT id, kind, start, end, bundle, app, window, body, session, meta, device_id, device_name
             FROM candidates
-            WHERE (kind = 'edit' AND position <= 12)
-               OR (kind = 'ocr' AND position <= 4)
+            WHERE kind = 'edit'
+               OR (kind = 'ocr' AND position <= 6)
                OR (kind = 'activity' AND position <= 4)
                OR (kind = 'file' AND position <= 2)
             ORDER BY priority, position, start DESC
@@ -417,7 +416,7 @@ final class JournalStore: @unchecked Sendable {
         let scan = try query("SELECT value FROM metadata WHERE key = 'last_scan'", row: { Self.date($0, 0) }).first
         let begin = min(now, max(first, scan ?? first))
         try transaction {
-            for kind in ReportKind.allCases {
+            for kind in ReportKind.activeCases {
                 for period in ReportCalendar.closedPeriods(kind: kind, first: begin, now: now, calendar: calendar) {
                     let hasEvents = try query("""
                         SELECT 1 FROM events WHERE start < ? AND (start >= ? OR end > ?) LIMIT 1
@@ -439,14 +438,15 @@ final class JournalStore: @unchecked Sendable {
     func due(now: Date, after cutoff: Date = .distantPast) throws -> StoredReport? {
         try query("""
             SELECT r.* FROM reports r WHERE r.state != 'ready' AND r.next_attempt <= ?
+            AND r.kind IN ('day', 'week')
             AND r.id NOT LIKE 'manual:%' AND r.end > ?
             AND NOT EXISTS (
                 SELECT 1 FROM reports c
-                WHERE c.kind = CASE r.kind WHEN 'day' THEN 'hour' WHEN 'week' THEN 'day' ELSE '' END
+                WHERE c.kind = CASE r.kind WHEN 'week' THEN 'day' ELSE '' END
                 AND c.start >= r.start AND c.end <= r.end AND c.state != 'ready'
                 AND c.id NOT LIKE 'manual:%' AND c.end > ?
             )
-            ORDER BY CASE r.kind WHEN 'hour' THEN 0 WHEN 'day' THEN 1 ELSE 2 END, r.start DESC LIMIT 1
+            ORDER BY CASE r.kind WHEN 'day' THEN 0 ELSE 1 END, r.start DESC LIMIT 1
             """, [now, cutoff, cutoff], row: Self.report).first
     }
 

@@ -282,10 +282,10 @@ struct MenuBarPopoverView: View {
                 }
 
                 if model.codexEnabled {
-                    MenuBarActionRow(model.generating ? "Generating Report…" : "Generate Last Hour Report", icon: "sparkles") {
-                        model.generateLastHour()
+                    MenuBarActionRow(model.generating ? "Generating Report…" : "Summarize Today", icon: "sparkles") {
+                        model.generateManualDayReport(for: Date())
                     }
-                    .disabled(model.generating)
+                    .disabled(model.generating || !model.isProviderReady)
                 }
 
                 HStack(spacing: 4) {

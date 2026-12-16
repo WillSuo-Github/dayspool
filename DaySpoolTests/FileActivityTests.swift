@@ -93,17 +93,17 @@ final class FileActivityTests: XCTestCase {
     func testDisablingFileReportsDoesNotResendAnEarlierFileBasedSummary() async throws {
         let store = try JournalStore(path: ":memory:")
         let start = Date(timeIntervalSince1970: 0)
-        let hour = ReportPeriod(kind: .hour, start: start, end: start.addingTimeInterval(3600))
         let day = ReportPeriod(kind: .day, start: start, end: start.addingTimeInterval(86_400))
+        let week = ReportPeriod(kind: .week, start: start, end: start.addingTimeInterval(7 * 86_400))
         let item = ReportContent.Item(project: "Fixture", update: "A private name", status: .observed,
                                       evidenceIDs: ["synthetic"])
-        try store.enqueue(hour)
-        try store.save(.init(items: [item], includesFileEvidence: true, fileActivitySince: start), for: hour)
+        try store.enqueue(day)
+        try store.save(.init(items: [item], includesFileEvidence: true, fileActivitySince: start), for: day)
         // The executable must never be invoked when the only evidence is an excluded summary.
         let generator = ReportGenerator(store: store, client: .init(executable: URL(fileURLWithPath: "/usr/bin/false")))
-        let report = try await generator.generate(period: day, language: "English")
+        let report = try await generator.generate(period: week, language: "English")
         XCTAssertTrue(report.items.isEmpty)
-        let afterReenable = try await generator.generate(period: day, language: "English",
+        let afterReenable = try await generator.generate(period: week, language: "English",
                                                          filesSince: start.addingTimeInterval(10))
         XCTAssertTrue(afterReenable.items.isEmpty)
     }

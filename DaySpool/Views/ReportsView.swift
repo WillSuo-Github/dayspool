@@ -187,14 +187,7 @@ struct ReportsView: View {
     private var primaryGenerateButton: some View {
         switch kind {
         case .hour:
-            Button {
-                model.generateLastHour()
-            } label: {
-                Label("Generate Last Hour", systemImage: "sparkles")
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(model.generating || !model.isProviderReady)
+            EmptyView()
         case .day:
             Button {
                 model.generateManualDayReport(for: Date())
@@ -225,7 +218,7 @@ struct ReportsView: View {
                 systemImage: "sparkles.rectangle.stack",
                 description: Text(model.codexEnabled
                     ? "Reports are queued automatically when a period with recorded activity ends, or you can generate one right now."
-                    : "Choose an AI provider (Codex CLI, Claude CLI, OpenAI, DeepSeek, Anthropic, Gemini, or local Ollama) in Settings to generate rich reports.")
+                    : "Choose an AI provider (Codex CLI, Claude CLI, agy CLI, OpenAI, DeepSeek, Anthropic, Gemini, or local Ollama) in Settings to generate rich reports.")
             )
             if model.codexEnabled {
                 primaryGenerateButton
@@ -292,6 +285,19 @@ struct ReportsView: View {
                     }
                 }
                 Spacer()
+                if let stats = report.content?.budgetStats, stats.wasTruncated {
+                    HStack(spacing: 3) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9))
+                        Text("Over Budget")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .help("Evidence exceeded the \(max(1, stats.budgetBytes / 1024)) KB budget; \(stats.omittedCount) records omitted.")
+                }
             }
         }
         .padding(.vertical, 5)
@@ -316,6 +322,28 @@ struct ReportsView: View {
                                         }
                                         if report.period.isManual {
                                             StatusPill(text: "Manual", icon: "hand.tap", tint: .secondary)
+                                        }
+                                        if let stats = content.budgetStats {
+                                            let budgetKB = max(1, stats.budgetBytes / 1024)
+                                            let usedKB = max(1, (stats.usedBytes + 512) / 1024)
+                                            if stats.wasTruncated {
+                                                StatusPill(
+                                                    text: "Over \(budgetKB) KB Budget",
+                                                    icon: "exclamationmark.triangle.fill",
+                                                    tint: .orange
+                                                )
+                                            } else {
+                                                StatusPill(
+                                                    text: "\(usedKB) / \(budgetKB) KB",
+                                                    icon: "checkmark.shield",
+                                                    tint: .secondary
+                                                )
+                                                .help(
+                                                    stats.deduplicatedOCRCount > 0
+                                                        ? "Complete evidence (\(stats.includedCount) records; \(stats.deduplicatedOCRCount) overlapping OCR captures deduplicated)."
+                                                        : "Complete evidence (\(stats.includedCount) records included within the \(budgetKB) KB budget)."
+                                                )
+                                            }
                                         }
                                     }
                                     Text(report.period.label)
@@ -380,6 +408,10 @@ struct ReportsView: View {
                                 }
                             }
                         }
+                    }
+
+                    if let stats = content.budgetStats, stats.wasTruncated {
+                        budgetTruncationBanner(stats)
                     }
 
                     if content.items.isEmpty && (content.overview ?? "").isEmpty {
@@ -472,6 +504,39 @@ struct ReportsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
         }
+    }
+
+    private func budgetTruncationBanner(_ stats: ReportContent.BudgetStats) -> some View {
+        let budgetKB = max(1, stats.budgetBytes / 1024)
+        let usedKB = max(1, (stats.usedBytes + 512) / 1024)
+        let totalKB = max(1, (stats.totalCandidateBytes + 512) / 1024)
+        let totalCount = stats.includedCount + stats.omittedCount
+        let dedupNote = stats.deduplicatedOCRCount > 0
+            ? ", after deduplicating \(stats.deduplicatedOCRCount) overlapping screen captures"
+            : ""
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Evidence exceeded the \(budgetKB) KB budget — some information may be missing")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("Included \(stats.includedCount) of \(totalCount) records (\(usedKB) KB sent out of \(totalKB) KB total; \(stats.omittedCount) lower-priority records omitted\(dedupNote)).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.42), lineWidth: 1)
+        )
     }
 
     private func timeSnapshotStrip(_ snap: ReportContent.TimeSnapshot) -> some View {

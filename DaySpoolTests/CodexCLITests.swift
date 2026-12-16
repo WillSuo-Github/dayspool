@@ -201,6 +201,65 @@ final class CodexCLITests: XCTestCase {
         XCTAssertThrowsError(try ReportProviderFactory.makeClient(from: remoteNoKey))
     }
 
+    @MainActor
+    func testBudgetOverflowMarksBudgetStatsTruncated() async throws {
+        let fake = try fixture(script: """
+            #!/bin/sh
+            while [ "$#" -gt 0 ]; do
+              case "$1" in --output-last-message) out="$2"; shift ;; esac
+              shift
+            done
+            cat > /dev/null
+            printf '%s' '{"headline":"Partial day","overview":"Trimmed test.","items":[{"project":"DaySpool","update":"Recorded partial evidence.","status":"inProgress","evidenceIDs":["e3"]}]}' > "$out"
+            """)
+        defer { try? FileManager.default.removeItem(at: fake.deletingLastPathComponent()) }
+        let store = try JournalStore(path: ":memory:")
+        let start = Date(timeIntervalSince1970: 3600)
+        let longText = String(repeating: "Detailed engineering notes on report budget behavior. ", count: 5)
+        try store.insertBatch([
+            JournalEvent(id: "e1", kind: .edit, start: start, bundleID: "com.apple.dt.Xcode",
+                         appName: "Xcode", window: "DaySpool", body: longText),
+            JournalEvent(id: "e2", kind: .edit, start: start.addingTimeInterval(60), bundleID: "com.apple.dt.Xcode",
+                         appName: "Xcode", window: "DaySpool", body: longText),
+            JournalEvent(id: "e3", kind: .edit, start: start.addingTimeInterval(120), bundleID: "com.apple.dt.Xcode",
+                         appName: "Xcode", window: "DaySpool", body: longText)
+        ])
+        let period = ReportPeriod(kind: .day, start: Date(timeIntervalSince1970: 0),
+                                  end: Date(timeIntervalSince1970: 86_400), isManual: true)
+        let result = try await ReportGenerator(store: store, client: .init(executable: fake), budgetBytes: 420)
+            .generate(period: period, language: "English")
+        let stats = try XCTUnwrap(result.budgetStats)
+        XCTAssertTrue(stats.wasTruncated)
+        XCTAssertEqual(stats.budgetBytes, 420)
+        XCTAssertEqual(stats.includedCount, 1)
+        XCTAssertEqual(stats.omittedCount, 2)
+        XCTAssertGreaterThan(stats.totalCandidateBytes, stats.budgetBytes)
+        let md = result.markdown(for: period)
+        XCTAssertTrue(md.contains("[!WARNING]"))
+    }
+
+    func testDeduplicateOverlappingOCRSupersedesNearDuplicates() {
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let earlier = JournalEvent(
+            id: "ocr-1", kind: .ocr, start: t0, bundleID: "com.t3tools.t3code",
+            appName: "T3 Code", window: "DaySpool",
+            body: "Building the 500KB report budget\nUpdating JournalStore evidence query\nAdding UI truncation warning banner\nRunning unit tests now"
+        )
+        let later = JournalEvent(
+            id: "ocr-2", kind: .ocr, start: t0.addingTimeInterval(20), bundleID: "com.t3tools.t3code",
+            appName: "T3 Code", window: "DaySpool",
+            body: "Building the 500KB report budget\nUpdating JournalStore evidence query\nAdding UI truncation warning banner\nRunning unit tests now\nAll 42 tests passed!"
+        )
+        let otherWindow = JournalEvent(
+            id: "ocr-3", kind: .ocr, start: t0.addingTimeInterval(40), bundleID: "com.google.Chrome",
+            appName: "Chrome", window: "GitHub PR #12",
+            body: "Merged pull request #12\nRelease v1.2.0 tagged and deployed"
+        )
+        let (kept, removed) = ReportGenerator.deduplicateOverlappingOCR([earlier, later, otherWindow])
+        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(kept.map(\.id), ["ocr-2", "ocr-3"])
+    }
+
     private func fixture(script: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,

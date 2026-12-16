@@ -2,6 +2,11 @@ import Foundation
 
 enum ReportKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case hour, day, week
+
+    /// Active report cadences scheduled and displayed in the UI.
+    /// `.hour` is retained in the enum solely to decode legacy SQLite rows cleanly.
+    static let activeCases: [ReportKind] = [.day, .week]
+
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -21,8 +26,7 @@ enum ReportKind: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var dependency: ReportKind? {
         switch self {
-        case .hour: nil
-        case .day: .hour
+        case .hour, .day: nil
         case .week: .day
         }
     }
@@ -112,6 +116,17 @@ struct ReportContent: Codable, Equatable, Sendable {
         let topApps: [AppSlice]
     }
 
+    struct BudgetStats: Codable, Equatable, Sendable {
+        let budgetBytes: Int
+        let usedBytes: Int
+        let totalCandidateBytes: Int
+        let includedCount: Int
+        let omittedCount: Int
+        let deduplicatedOCRCount: Int
+
+        var wasTruncated: Bool { omittedCount > 0 }
+    }
+
     enum Status: String, Codable, CaseIterable, Sendable {
         case completed, inProgress, blocked, next, observed
         var title: String {
@@ -131,6 +146,7 @@ struct ReportContent: Codable, Equatable, Sendable {
     let nextSteps: [String]?
     /// Set by DaySpool from local SQLite stats, not model-generated.
     let timeSnapshot: TimeSnapshot?
+    let budgetStats: BudgetStats?
     let providerLabel: String?
     /// Set by DaySpool from the inputs, not from model-provided metadata.
     let includesFileEvidence: Bool?
@@ -141,6 +157,7 @@ struct ReportContent: Codable, Equatable, Sendable {
          overview: String? = nil,
          nextSteps: [String]? = nil,
          timeSnapshot: TimeSnapshot? = nil,
+         budgetStats: BudgetStats? = nil,
          providerLabel: String? = nil,
          includesFileEvidence: Bool? = nil,
          fileActivitySince: Date? = nil) {
@@ -149,6 +166,7 @@ struct ReportContent: Codable, Equatable, Sendable {
         self.items = items
         self.nextSteps = nextSteps
         self.timeSnapshot = timeSnapshot
+        self.budgetStats = budgetStats
         self.providerLabel = providerLabel
         self.includesFileEvidence = includesFileEvidence
         self.fileActivitySince = fileActivitySince
@@ -158,6 +176,11 @@ struct ReportContent: Codable, Equatable, Sendable {
         var parts = ["# \(period.kind.title) Report · \(period.label)"]
         if let headline, !headline.isEmpty {
             parts.append("**\(headline)**")
+        }
+        if let budgetStats, budgetStats.wasTruncated {
+            let budgetKB = budgetStats.budgetBytes / 1024
+            let totalKB = max(1, (budgetStats.totalCandidateBytes + 512) / 1024)
+            parts.append("> [!WARNING]\n> Evidence exceeded the \(budgetKB) KB budget (total \(totalKB) KB). \(budgetStats.omittedCount) of \(budgetStats.includedCount + budgetStats.omittedCount) records were omitted; some activity may be missing from this summary.")
         }
         if let snap = timeSnapshot, snap.activeSeconds > 0 {
             let totalMins = Int((snap.activeSeconds / 60).rounded())
