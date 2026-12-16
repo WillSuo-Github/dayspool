@@ -481,7 +481,7 @@ struct OverviewView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(model.codexEnabled
                              ? "No AI summary generated for this day yet."
-                             : "Enable Codex CLI in Settings to automatically turn your timeline into structured hourly, daily, and weekly reports.")
+                             : "Enable an AI provider (Codex CLI, Claude CLI, OpenAI, Anthropic, Gemini, or local Ollama) in Settings to generate rich hourly, daily, and weekly reports.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
 
@@ -489,17 +489,17 @@ struct OverviewView: View {
                             HStack(spacing: 8) {
                                 Button {
                                     model.generateManualDayReport(for: model.selectedDate)
-                                    model.activeSection = .reports(.hour)
+                                    model.activeSection = .reports(.day)
                                 } label: {
                                     Label(model.generating ? "Generating…" : "Summarize Day", systemImage: "sparkles")
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                                .disabled(model.generating)
+                                .disabled(model.generating || !model.isProviderReady)
                             }
                         } else {
                             SettingsLink {
-                                Label("Configure Codex CLI", systemImage: "gear")
+                                Label("Configure AI Provider", systemImage: "gear")
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)

@@ -42,7 +42,16 @@ final class DaySpoolModel {
     var excludedApps: Set<String>
     private(set) var codexEnabled: Bool
     private(set) var codexPath: String
+    private(set) var claudePath: String
+    private(set) var agyPath: String
+    private(set) var reportProviderKind: ReportProviderKind
+    var reportBaseURL: String
+    var reportModel: String
+    var reportAPIKey: String
     var reportLanguage: String
+    var testingProvider = false
+    var providerTestMessage: String?
+    var providerTestSuccess: Bool?
     var syncEnabled: Bool
     var syncFolderPath: String
     var syncIncludeTextAndOCR: Bool
@@ -170,6 +179,13 @@ final class DaySpoolModel {
         excludedApps = Set(defaults.stringArray(forKey: "excludedApps") ?? [])
         codexEnabled = defaults.bool(forKey: "codexReportsEnabled")
         codexPath = defaults.string(forKey: "codexPath") ?? ""
+        claudePath = defaults.string(forKey: "claudePath") ?? ""
+        agyPath = defaults.string(forKey: "agyPath") ?? ""
+        let initialProvider = defaults.string(forKey: "reportProviderKind").flatMap(ReportProviderKind.init) ?? .codexCLI
+        reportProviderKind = initialProvider
+        reportBaseURL = defaults.string(forKey: "reportBaseURL:\(initialProvider.rawValue)") ?? initialProvider.defaultBaseURL
+        reportModel = defaults.string(forKey: "reportModel:\(initialProvider.rawValue)") ?? initialProvider.defaultModel
+        reportAPIKey = testing ? "" : ReportAPIKeyStore.load(for: initialProvider)
         codexSince = defaults.object(forKey: "codexReportsSince") as? Date
         reportLanguage = defaults.string(forKey: "reportLanguage") ?? "Auto"
         syncEnabled = defaults.bool(forKey: "syncEnabled")
@@ -451,7 +467,76 @@ final class DaySpoolModel {
         retryReports()
     }
 
-    // MARK: - Codex & Reports
+    // MARK: - AI Providers & Reports
+    var currentProviderConfig: ReportProviderConfig {
+        let exePath: String = switch reportProviderKind {
+        case .codexCLI: codexPath
+        case .claudeCLI: claudePath
+        case .agyCLI: agyPath
+        default: ""
+        }
+        return ReportProviderConfig(
+            kind: reportProviderKind,
+            executablePath: exePath,
+            baseURL: reportBaseURL,
+            model: reportModel,
+            apiKey: reportAPIKey
+        )
+    }
+
+    var activeCLIExecutable: URL? {
+        switch reportProviderKind {
+        case .codexCLI: CodexCLI.locate(override: codexPath)
+        case .claudeCLI: ClaudeCLI.locate(override: claudePath)
+        case .agyCLI: AgyCLI.locate(override: agyPath)
+        default: nil
+        }
+    }
+
+    var hasActiveCLIOverride: Bool {
+        switch reportProviderKind {
+        case .codexCLI: !codexPath.isEmpty
+        case .claudeCLI: !claudePath.isEmpty
+        case .agyCLI: !agyPath.isEmpty
+        default: false
+        }
+    }
+
+    var activeProviderLabel: String {
+        if let client = try? ReportProviderFactory.makeClient(from: currentProviderConfig) {
+            return client.displayName
+        }
+        return currentProviderConfig.displayLabel
+    }
+
+    var isProviderReady: Bool {
+        (try? ReportProviderFactory.makeClient(from: currentProviderConfig)) != nil
+    }
+
+    func switchReportProvider(_ kind: ReportProviderKind) {
+        guard kind != reportProviderKind else { return }
+        persistReportSettings()
+        reportProviderKind = kind
+        reportBaseURL = defaults.string(forKey: "reportBaseURL:\(kind.rawValue)") ?? kind.defaultBaseURL
+        reportModel = defaults.string(forKey: "reportModel:\(kind.rawValue)") ?? kind.defaultModel
+        reportAPIKey = testing ? "" : ReportAPIKeyStore.load(for: kind)
+        providerTestMessage = nil
+        providerTestSuccess = nil
+        statusMessage = nil
+        defaults.set(kind.rawValue, forKey: "reportProviderKind")
+        cancelJob()
+        if codexEnabled { retryReports() }
+    }
+
+    func applyOpenAIPreset(_ preset: OpenAIPreset) {
+        if reportProviderKind != .openAICompatible {
+            switchReportProvider(.openAICompatible)
+        }
+        reportBaseURL = preset.baseURL
+        reportModel = preset.model
+        saveReportSettings()
+    }
+
     func setCodexEnabled(_ enabled: Bool) {
         if enabled && !codexEnabled { codexSince = Date() }
         codexEnabled = enabled
@@ -461,30 +546,88 @@ final class DaySpoolModel {
     func selectCodex(at path: String) {
         guard codexPath != path else { return }
         codexPath = path
-        codexEnabled = false
+        if reportProviderKind == .codexCLI { codexEnabled = false }
+        saveReportSettings()
+    }
+
+    func selectCLIExecutable(at path: String) {
+        switch reportProviderKind {
+        case .codexCLI:
+            guard codexPath != path else { return }
+            codexPath = path
+        case .claudeCLI:
+            guard claudePath != path else { return }
+            claudePath = path
+        case .agyCLI:
+            guard agyPath != path else { return }
+            agyPath = path
+        default:
+            return
+        }
+        providerTestMessage = nil
+        providerTestSuccess = nil
         saveReportSettings()
     }
 
     func saveReportSettings() {
         persistReportSettings()
         cancelJob()
-        retryReports()
+        if codexEnabled { retryReports() }
     }
 
     private func persistReportSettings() {
         defaults.set(codexEnabled, forKey: "codexReportsEnabled")
         defaults.set(codexPath, forKey: "codexPath")
+        defaults.set(claudePath, forKey: "claudePath")
+        defaults.set(agyPath, forKey: "agyPath")
+        defaults.set(reportProviderKind.rawValue, forKey: "reportProviderKind")
+        defaults.set(reportBaseURL, forKey: "reportBaseURL:\(reportProviderKind.rawValue)")
+        defaults.set(reportModel, forKey: "reportModel:\(reportProviderKind.rawValue)")
+        if !testing && !reportProviderKind.isCLI {
+            ReportAPIKeyStore.save(reportAPIKey, for: reportProviderKind)
+        }
         defaults.set(reportLanguage, forKey: "reportLanguage")
         defaults.set(codexSince, forKey: "codexReportsSince")
     }
 
-    func generateLastHour() {
-        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
-            if !codexEnabled { statusMessage = "Enable Codex CLI in Settings to generate reports." }
+    func testReportProvider() {
+        guard !testingProvider else { return }
+        persistReportSettings()
+        let client: any ReportSummarizingClient
+        do {
+            client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
+        } catch {
+            providerTestSuccess = false
+            providerTestMessage = error.localizedDescription
             return
         }
-        guard let executable = codexExecutable else {
-            statusMessage = "Codex CLI was not found. Choose its executable in Settings."
+        testingProvider = true
+        providerTestMessage = nil
+        providerTestSuccess = nil
+        Task { [weak self] in
+            defer { self?.testingProvider = false }
+            let probe = ReportInput(detail: "10:00 · activity · DaySpool / Connection Test · 60s", evidenceIDs: ["probe-1"])
+            do {
+                _ = try await client.summarize(kind: .hour, input: [probe], language: "English", timeContext: "Total active time: 1m")
+                self?.providerTestSuccess = true
+                self?.providerTestMessage = "\(client.displayName) connected and returned valid structured JSON."
+            } catch {
+                self?.providerTestSuccess = false
+                self?.providerTestMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func generateLastHour() {
+        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
+            if !codexEnabled { statusMessage = "Enable AI Reports in Settings to generate reports." }
+            return
+        }
+        let client: any ReportSummarizingClient
+        do {
+            client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
+        } catch {
+            statusMessage = error.localizedDescription
             return
         }
         let end = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
@@ -493,17 +636,20 @@ final class DaySpoolModel {
             try store.enqueue(period)
             reloadReports()
             run(.init(period: period, state: .pending, content: nil, nextAttempt: .distantPast),
-                store: store, executable: executable)
+                store: store, client: client)
         } catch { statusMessage = error.localizedDescription }
     }
 
     func generateManualDayReport(for date: Date? = nil) {
         guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
-            if !codexEnabled { statusMessage = "Enable Codex CLI in Settings to generate reports." }
+            if !codexEnabled { statusMessage = "Enable AI Reports in Settings to generate reports." }
             return
         }
-        guard let executable = codexExecutable else {
-            statusMessage = "Codex CLI was not found. Choose its executable in Settings."
+        let client: any ReportSummarizingClient
+        do {
+            client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
+        } catch {
+            statusMessage = error.localizedDescription
             return
         }
         let targetDate = date ?? selectedDate
@@ -511,26 +657,55 @@ final class DaySpoolModel {
         let now = Date()
         let end = min(interval.end, Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down)))
         guard end > interval.start else { return }
-        let period = ReportPeriod(kind: .hour, start: interval.start, end: end, isManual: true)
+        let period = ReportPeriod(kind: .day, start: interval.start, end: end, isManual: true)
         do {
             try store.enqueue(period)
             reloadReports()
             run(.init(period: period, state: .pending, content: nil, nextAttempt: .distantPast),
-                store: store, executable: executable)
+                store: store, client: client)
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    func generateManualWeekReport(for date: Date? = nil) {
+        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
+            if !codexEnabled { statusMessage = "Enable AI Reports in Settings to generate reports." }
+            return
+        }
+        let client: any ReportSummarizingClient
+        do {
+            client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
+        } catch {
+            statusMessage = error.localizedDescription
+            return
+        }
+        let targetDate = date ?? selectedDate
+        guard let interval = calendar.dateInterval(of: .weekOfYear, for: targetDate) else { return }
+        let now = Date()
+        let end = min(interval.end, Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down)))
+        guard end > interval.start else { return }
+        let period = ReportPeriod(kind: .week, start: interval.start, end: end, isManual: true)
+        do {
+            try store.enqueue(period)
+            reloadReports()
+            run(.init(period: period, state: .pending, content: nil, nextAttempt: .distantPast),
+                store: store, client: client)
         } catch { statusMessage = error.localizedDescription }
     }
 
     func regenerateReport(_ report: StoredReport) {
         guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else { return }
-        guard let executable = codexExecutable else {
-            statusMessage = "Codex CLI was not found. Choose its executable in Settings."
+        let client: any ReportSummarizingClient
+        do {
+            client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
+        } catch {
+            statusMessage = error.localizedDescription
             return
         }
         do {
             try store.resetReport(report.period)
             reloadReports()
             run(.init(period: report.period, state: .pending, content: nil, nextAttempt: .distantPast),
-                store: store, executable: executable)
+                store: store, client: client)
         } catch { statusMessage = error.localizedDescription }
     }
 
@@ -966,16 +1141,19 @@ final class DaySpoolModel {
             }
             guard codexEnabled, job == nil, now >= nextCodexAttempt,
                   let next = try store.due(now: now, after: codexSince ?? .distantPast) else { return }
-            guard let executable = codexExecutable else {
-                statusMessage = "Codex CLI was not found. Choose its executable in Settings."
+            let client: any ReportSummarizingClient
+            do {
+                client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
+            } catch {
+                statusMessage = error.localizedDescription
                 nextCodexAttempt = now.addingTimeInterval(5 * 60)
                 return
             }
-            run(next, store: store, executable: executable)
+            run(next, store: store, client: client)
         } catch { statusMessage = error.localizedDescription }
     }
 
-    private func run(_ report: StoredReport, store: JournalStore, executable: URL) {
+    private func run(_ report: StoredReport, store: JournalStore, client: any ReportSummarizingClient) {
         let cutoff = report.period.isManual ? Date.distantPast : codexSince ?? .distantPast
         let filesSince = fileActivitySince
         let lang = reportLanguage == "Auto"
@@ -997,7 +1175,7 @@ final class DaySpoolModel {
                 }
             }
             do {
-                let output = try await ReportGenerator(store: store, client: .init(executable: executable))
+                let output = try await ReportGenerator(store: store, client: client)
                     .generate(period: report.period, language: lang, after: cutoff, filesSince: filesSince)
                 try Task.checkCancellation()
                 try store.save(output, for: report.period)

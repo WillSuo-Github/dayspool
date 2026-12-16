@@ -77,16 +77,43 @@ struct StoredReport: Identifiable {
     var id: String { period.id }
 }
 
-struct ReportContent: Codable, Equatable {
-    struct Item: Codable, Equatable {
+struct ReportContent: Codable, Equatable, Sendable {
+    struct Item: Codable, Equatable, Sendable {
         let project: String
         let update: String
+        let details: [String]?
+        let timeHint: String?
         let status: Status
         let evidenceIDs: [String]
+
+        init(project: String, update: String, status: Status, evidenceIDs: [String],
+             details: [String]? = nil, timeHint: String? = nil) {
+            self.project = project
+            self.update = update
+            self.details = details
+            self.timeHint = timeHint
+            self.status = status
+            self.evidenceIDs = evidenceIDs
+        }
     }
 
-    enum Status: String, Codable, CaseIterable {
-        case observed, inProgress, completed, blocked, next
+    struct AppSlice: Codable, Equatable, Sendable, Identifiable {
+        let appName: String
+        let bundleID: String
+        let seconds: TimeInterval
+
+        var id: String { bundleID.isEmpty ? appName : bundleID }
+    }
+
+    struct TimeSnapshot: Codable, Equatable, Sendable {
+        let activeSeconds: TimeInterval
+        let activeStart: Date?
+        let activeEnd: Date?
+        let topApps: [AppSlice]
+    }
+
+    enum Status: String, Codable, CaseIterable, Sendable {
+        case completed, inProgress, blocked, next, observed
         var title: String {
             switch self {
             case .observed: "Observed"
@@ -98,27 +125,78 @@ struct ReportContent: Codable, Equatable {
         }
     }
 
+    let headline: String?
+    let overview: String?
     let items: [Item]
+    let nextSteps: [String]?
+    /// Set by DaySpool from local SQLite stats, not model-generated.
+    let timeSnapshot: TimeSnapshot?
+    let providerLabel: String?
     /// Set by DaySpool from the inputs, not from model-provided metadata.
     let includesFileEvidence: Bool?
     let fileActivitySince: Date?
 
-    init(items: [Item], includesFileEvidence: Bool? = nil, fileActivitySince: Date? = nil) {
+    init(items: [Item],
+         headline: String? = nil,
+         overview: String? = nil,
+         nextSteps: [String]? = nil,
+         timeSnapshot: TimeSnapshot? = nil,
+         providerLabel: String? = nil,
+         includesFileEvidence: Bool? = nil,
+         fileActivitySince: Date? = nil) {
+        self.headline = headline
+        self.overview = overview
         self.items = items
+        self.nextSteps = nextSteps
+        self.timeSnapshot = timeSnapshot
+        self.providerLabel = providerLabel
         self.includesFileEvidence = includesFileEvidence
         self.fileActivitySince = fileActivitySince
     }
 
     func markdown(for period: ReportPeriod) -> String {
-        var parts = ["# \(period.kind.title) report · \(period.label)"]
-        for status in Status.allCases {
-            let lines = items.filter { $0.status == status }.map {
-                let evidence = $0.evidenceIDs.joined(separator: ", ")
-                return "- **\($0.project)**: \($0.update) (Evidence: \(evidence))"
-            }
-            if !lines.isEmpty { parts.append("## \(status.title)\n\n" + lines.joined(separator: "\n")) }
+        var parts = ["# \(period.kind.title) Report · \(period.label)"]
+        if let headline, !headline.isEmpty {
+            parts.append("**\(headline)**")
         }
-        if items.isEmpty { parts.append("No supported updates for this period.") }
+        if let snap = timeSnapshot, snap.activeSeconds > 0 {
+            let totalMins = Int((snap.activeSeconds / 60).rounded())
+            let dur = totalMins >= 60 ? "\(totalMins / 60)h \(totalMins % 60)m" : "\(totalMins)m"
+            var meta = "Active time: **\(dur)**"
+            if let s = snap.activeStart, let e = snap.activeEnd {
+                meta += " (\(s.formatted(date: .omitted, time: .shortened)) – \(e.formatted(date: .omitted, time: .shortened)))"
+            }
+            if !snap.topApps.isEmpty {
+                let apps = snap.topApps.prefix(5).map { "\($0.appName) \(Int(($0.seconds / 60).rounded()))m" }.joined(separator: " · ")
+                meta += " · Top apps: \(apps)"
+            }
+            parts.append("> \(meta)")
+        }
+        if let overview, !overview.isEmpty {
+            parts.append("## Overview\n\n\(overview)")
+        }
+        for status in Status.allCases {
+            let matching = items.filter { $0.status == status }
+            if !matching.isEmpty {
+                let blocks = matching.map { item -> String in
+                    let hint = item.timeHint.flatMap { $0.isEmpty ? nil : " _(\($0))_" } ?? ""
+                    let evidence = item.evidenceIDs.joined(separator: ", ")
+                    var block = "### \(item.project)\(hint)\n\n\(item.update)"
+                    if let details = item.details, !details.isEmpty {
+                        block += "\n" + details.map { "- \($0)" }.joined(separator: "\n")
+                    }
+                    block += "\n\n_Evidence: \(evidence)_"
+                    return block
+                }
+                parts.append("## \(status.title)\n\n" + blocks.joined(separator: "\n\n"))
+            }
+        }
+        if let nextSteps, !nextSteps.isEmpty {
+            parts.append("## Next Steps & Follow-ups\n\n" + nextSteps.map { "- [ ] \($0)" }.joined(separator: "\n"))
+        }
+        if items.isEmpty && (overview ?? "").isEmpty {
+            parts.append("No supported updates for this period.")
+        }
         return parts.joined(separator: "\n\n") + "\n"
     }
 }

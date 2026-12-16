@@ -51,7 +51,7 @@ struct ReportsView: View {
                         reportListRow(report)
                             .tag(report.id)
                             .contextMenu {
-                                if model.codexEnabled {
+                                if model.codexEnabled && model.isProviderReady {
                                     Button("Regenerate Report") {
                                         model.regenerateReport(report)
                                     }
@@ -64,18 +64,18 @@ struct ReportsView: View {
                             }
                     }
                     .listStyle(.inset)
-                    .frame(minWidth: 220, idealWidth: 265, maxWidth: 320)
+                    .frame(minWidth: 230, idealWidth: 275, maxWidth: 330)
 
                     if let selected {
                         reportDetail(selected)
-                            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+                            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         ContentUnavailableView(
                             "Select a Report",
                             systemImage: "doc.text.magnifyingglass",
-                            description: Text("Pick a generated summary to read its updates and inspect source records.")
+                            description: Text("Pick a generated summary to read its overview, key workstreams, and source records.")
                         )
-                        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color(nsColor: .windowBackgroundColor))
                     }
                 }
@@ -122,17 +122,37 @@ struct ReportsView: View {
             if model.generating {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text("Generating with Codex…")
+                    Text("Generating with \(model.activeProviderLabel)…")
                         .font(.callout.weight(.medium))
                 }
-            } else if model.codexEnabled {
-                StatusPill(
-                    text: model.codexExecutable != nil ? "Codex CLI Connected" : "Codex CLI Missing",
-                    icon: model.codexExecutable != nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
-                    tint: model.codexExecutable != nil ? .green : .orange
-                )
             } else {
-                StatusPill(text: "Codex Reports Disabled", icon: "sparkles", tint: .secondary)
+                Menu {
+                    ForEach(ReportProviderKind.allCases) { provider in
+                        Button {
+                            model.switchReportProvider(provider)
+                        } label: {
+                            HStack {
+                                Text(provider.title)
+                                if provider == model.reportProviderKind {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    StatusPill(
+                        text: model.codexEnabled
+                            ? (model.isProviderReady ? model.activeProviderLabel : "\(model.reportProviderKind.shortTitle) Needs Setup")
+                            : "AI Reports Off · \(model.reportProviderKind.shortTitle)",
+                        icon: model.codexEnabled
+                            ? (model.isProviderReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            : "sparkles",
+                        tint: model.codexEnabled ? (model.isProviderReady ? .green : .orange) : .secondary
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Switch active AI report provider")
             }
 
             Spacer()
@@ -146,20 +166,13 @@ struct ReportsView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(model.generating)
+                    .disabled(model.generating || !model.isProviderReady)
                 }
 
-                Button {
-                    model.generateLastHour()
-                } label: {
-                    Label("Generate Last Hour", systemImage: "sparkles")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.generating)
+                primaryGenerateButton
             } else {
                 SettingsLink {
-                    Label("Enable Codex in Settings", systemImage: "gearshape")
+                    Label("Configure AI Provider", systemImage: "gearshape")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -170,6 +183,39 @@ struct ReportsView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
+    @ViewBuilder
+    private var primaryGenerateButton: some View {
+        switch kind {
+        case .hour:
+            Button {
+                model.generateLastHour()
+            } label: {
+                Label("Generate Last Hour", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(model.generating || !model.isProviderReady)
+        case .day:
+            Button {
+                model.generateManualDayReport(for: Date())
+            } label: {
+                Label("Summarize Today", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(model.generating || !model.isProviderReady)
+        case .week:
+            Button {
+                model.generateManualWeekReport(for: Date())
+            } label: {
+                Label("Summarize This Week", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(model.generating || !model.isProviderReady)
+        }
+    }
+
     // MARK: - Empty State
 
     private var emptyReportsState: some View {
@@ -178,22 +224,14 @@ struct ReportsView: View {
                 "No \(kind.title) Reports Yet",
                 systemImage: "sparkles.rectangle.stack",
                 description: Text(model.codexEnabled
-                    ? "Reports are queued automatically when a period with recorded activity ends, or you can generate the last hour right now."
-                    : "Turn on Codex CLI in Settings to automatically summarize your recorded timeline into traceable reports.")
+                    ? "Reports are queued automatically when a period with recorded activity ends, or you can generate one right now."
+                    : "Choose an AI provider (Codex CLI, Claude CLI, OpenAI, DeepSeek, Anthropic, Gemini, or local Ollama) in Settings to generate rich reports.")
             )
             if model.codexEnabled {
-                HStack(spacing: 10) {
-                    Button {
-                        model.generateLastHour()
-                    } label: {
-                        Label("Generate Last Hour Now", systemImage: "sparkles")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.generating)
-                }
+                primaryGenerateButton
             } else {
                 SettingsLink {
-                    Label("Open Report Settings", systemImage: "gearshape")
+                    Label("Open AI Report Settings", systemImage: "gearshape")
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -206,7 +244,7 @@ struct ReportsView: View {
 
     private func reportListRow(_ report: StoredReport) -> some View {
         let isGenerating = model.generating && model.generatingPeriodID == report.period.id
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text(report.period.label)
                     .font(.subheadline.weight(.medium))
@@ -222,6 +260,13 @@ struct ReportsView: View {
                 }
             }
 
+            if let headline = report.content?.headline, !headline.isEmpty {
+                Text(verbatim: headline)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
             HStack(spacing: 6) {
                 if isGenerating {
                     ProgressView().controlSize(.mini)
@@ -232,7 +277,7 @@ struct ReportsView: View {
                     switch report.state {
                     case .ready:
                         let count = report.content?.items.count ?? 0
-                        Label(count == 0 ? "No updates" : "\(count) \(count == 1 ? "update" : "updates")",
+                        Label(count == 0 ? "No updates" : "\(count) \(count == 1 ? "workstream" : "workstreams")",
                               systemImage: "checkmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(.green)
@@ -259,51 +304,85 @@ struct ReportsView: View {
         if let content = report.content {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    // Header Card
-                    SurfaceCard(padding: 18) {
-                        HStack(alignment: .top, spacing: 14) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) {
-                                    StatusPill(text: "\(report.period.kind.title) Summary", icon: "sparkles", tint: .accentColor)
-                                    if report.period.isManual {
-                                        StatusPill(text: "Manual Run", icon: "hand.tap", tint: .secondary)
+                    // Header + Executive Summary Card
+                    SurfaceCard(padding: 20) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(alignment: .top, spacing: 14) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        StatusPill(text: "\(report.period.kind.title) Summary", icon: "sparkles", tint: .accentColor)
+                                        if let provider = content.providerLabel, !provider.isEmpty {
+                                            StatusPill(text: provider, tint: .secondary)
+                                        }
+                                        if report.period.isManual {
+                                            StatusPill(text: "Manual", icon: "hand.tap", tint: .secondary)
+                                        }
+                                    }
+                                    Text(report.period.label)
+                                        .font(.title2.weight(.semibold))
+                                    if let headline = content.headline, !headline.isEmpty {
+                                        Text(verbatim: headline)
+                                            .font(.headline)
+                                            .foregroundStyle(.primary.opacity(0.9))
+                                            .textSelection(.enabled)
                                     }
                                 }
-                                Text(report.period.label)
-                                    .font(.title2.weight(.semibold))
-                                Text("\(content.items.count) \(content.items.count == 1 ? "update" : "updates") grounded in recorded evidence")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            HStack(spacing: 8) {
-                                CopyButton(text: content.markdown(for: report.period), label: "Copy Markdown")
-                                Button {
-                                    document = MarkdownDocument(text: content.markdown(for: report.period))
-                                    fileName = "DaySpool-\(report.period.kind.rawValue)-\(Int(report.period.start.timeIntervalSince1970))"
-                                    showingExport = true
-                                } label: {
-                                    Label("Export…", systemImage: "square.and.arrow.up")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-
-                                if model.codexEnabled {
+                                Spacer()
+                                HStack(spacing: 8) {
+                                    CopyButton(text: content.markdown(for: report.period), label: "Copy Markdown")
                                     Button {
-                                        model.regenerateReport(report)
+                                        document = MarkdownDocument(text: content.markdown(for: report.period))
+                                        fileName = "DaySpool-\(report.period.kind.rawValue)-\(Int(report.period.start.timeIntervalSince1970))"
+                                        showingExport = true
                                     } label: {
-                                        Image(systemName: "arrow.clockwise")
+                                        Label("Export…", systemImage: "square.and.arrow.up")
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
-                                    .disabled(model.generating)
-                                    .help("Regenerate report")
+
+                                    if model.codexEnabled && model.isProviderReady {
+                                        Button {
+                                            model.regenerateReport(report)
+                                        } label: {
+                                            Image(systemName: "arrow.clockwise")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(model.generating)
+                                        .help("Regenerate with \(model.activeProviderLabel)")
+                                    }
+                                }
+                            }
+
+                            if let snap = content.timeSnapshot, snap.activeSeconds > 0 {
+                                Divider()
+                                timeSnapshotStrip(snap)
+                            }
+
+                            if let overview = content.overview, !overview.isEmpty {
+                                Divider()
+                                Text(verbatim: overview)
+                                    .font(.body)
+                                    .lineSpacing(4)
+                                    .foregroundStyle(.primary.opacity(0.92))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else if content.headline == nil && !content.items.isEmpty {
+                                HStack(spacing: 8) {
+                                    Text("\(content.items.count) \(content.items.count == 1 ? "update" : "updates") grounded in recorded evidence")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                    if model.codexEnabled && model.isProviderReady {
+                                        Text("· Click ↻ to upgrade this summary with the richer format")
+                                            .font(.caption)
+                                            .foregroundStyle(.tertiary)
+                                    }
                                 }
                             }
                         }
                     }
 
-                    if content.items.isEmpty {
+                    if content.items.isEmpty && (content.overview ?? "").isEmpty {
                         SurfaceCard(padding: 28) {
                             VStack(spacing: 8) {
                                 Image(systemName: "text.badge.checkmark")
@@ -323,9 +402,35 @@ struct ReportsView: View {
                             }
                         }
                     }
+
+                    if let nextSteps = content.nextSteps, !nextSteps.isEmpty {
+                        SurfaceCard(padding: 18) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checklist")
+                                        .foregroundStyle(.purple)
+                                    Text("Next Steps & Follow-ups")
+                                        .font(.headline)
+                                }
+                                ForEach(Array(nextSteps.enumerated()), id: \.offset) { _, step in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "arrow.turn.down.right")
+                                            .font(.caption)
+                                            .foregroundStyle(.purple.opacity(0.8))
+                                            .padding(.top, 3)
+                                        Text(verbatim: step)
+                                            .font(.callout)
+                                            .lineSpacing(3)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                 }
                 .padding(22)
-                .frame(maxWidth: 880, alignment: .leading)
+                .frame(maxWidth: 900, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .background(Color(nsColor: .windowBackgroundColor))
@@ -337,11 +442,11 @@ struct ReportsView: View {
                         .controlSize(.large)
                     Text("Generating \(report.period.label)…")
                         .font(.headline)
-                    Text("Codex CLI is summarizing your local evidence. This usually takes 10–30 seconds.")
+                    Text("\(model.activeProviderLabel) is synthesizing your local timeline. This usually takes 10–30 seconds.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 360)
+                        .frame(maxWidth: 380)
                 } else {
                     ContentUnavailableView(
                         report.state == .failed ? "Report Needs Retry" : "Report Queued",
@@ -349,7 +454,7 @@ struct ReportsView: View {
                         description: Text(model.statusMessage ??
                             "Reports generate automatically once earlier dependent summaries are ready.")
                     )
-                    if model.codexEnabled {
+                    if model.codexEnabled && model.isProviderReady {
                         Button {
                             if report.period.isManual {
                                 model.regenerateReport(report)
@@ -366,6 +471,44 @@ struct ReportsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
+        }
+    }
+
+    private func timeSnapshotStrip(_ snap: ReportContent.TimeSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 16) {
+                Label(DurationFormatter.compact(snap.activeSeconds) + " active", systemImage: "clock.fill")
+                    .font(.callout.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(EventKind.activity.tint)
+
+                if let s = snap.activeStart, let e = snap.activeEnd {
+                    Text("\(s.formatted(date: .omitted, time: .shortened)) – \(e.formatted(date: .omitted, time: .shortened))")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            if !snap.topApps.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(snap.topApps.prefix(6)) { app in
+                            HStack(spacing: 6) {
+                                AppIconView(bundleID: app.bundleID, appName: app.appName, size: 16)
+                                Text(app.appName)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                Text(DurationFormatter.compact(app.seconds))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.045), in: Capsule())
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -388,17 +531,44 @@ struct ReportsView: View {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 SurfaceCard(padding: 16, cornerRadius: 12) {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(verbatim: item.project)
                                 .font(.headline)
+                            if let hint = item.timeHint, !hint.isEmpty {
+                                Text(verbatim: hint)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.primary.opacity(0.055), in: Capsule())
+                            }
                             Spacer()
                             StatusPill(text: status.title, icon: status.icon, tint: status.tint)
                         }
 
                         Text(verbatim: item.update)
                             .font(.body)
-                            .lineSpacing(3)
+                            .lineSpacing(3.5)
                             .textSelection(.enabled)
+
+                        if let details = item.details, !details.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(Array(details.enumerated()), id: \.offset) { _, bullet in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Circle()
+                                            .fill(status.tint.opacity(0.75))
+                                            .frame(width: 5, height: 5)
+                                            .padding(.top, 6)
+                                        Text(verbatim: bullet)
+                                            .font(.callout)
+                                            .foregroundStyle(.secondary)
+                                            .lineSpacing(2.5)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
 
                         let sources = model.evidence(item.evidenceIDs)
                         if !sources.isEmpty {

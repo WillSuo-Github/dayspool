@@ -33,6 +33,7 @@
 		DA2D0C248E08004A1E2CEA4E /* ScreenTextReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3D98FFE8059C77FF7A49E1E /* ScreenTextReader.swift */; };
 		DCCCB12D3F07AE8DA51A5B5A /* TimelineStory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2822DB54778C43B663A6BC1A /* TimelineStory.swift */; };
 		F0348200BA90D63387AEDE81 /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96EDEFBB63AB266219046208 /* DesignSystem.swift */; };
+		F3CEDC106132D6257BA49E48 /* ReportProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7328BD3737AB18DFBC2FE51 /* ReportProvider.swift */; };
 		F625268CE9F38B15753C266B /* FileChange.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AE1465AAD24F86771CB5D7D /* FileChange.swift */; };
 		FB220345D5060745FA8B32C4 /* CodexCLITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E8107F81847917B07F566AF /* CodexCLITests.swift */; };
 		FF8376DD510501140F2E4B57 /* CaptureCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 321BFD568E5D8EFF1F088FEE /* CaptureCoordinator.swift */; };
@@ -79,6 +80,7 @@
 		9AE1465AAD24F86771CB5D7D /* FileChange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileChange.swift; sourceTree = "<group>"; };
 		A32217223EE8CFB7364BF8EC /* WelcomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WelcomeView.swift; sourceTree = "<group>"; };
 		B3D98FFE8059C77FF7A49E1E /* ScreenTextReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenTextReader.swift; sourceTree = "<group>"; };
+		D7328BD3737AB18DFBC2FE51 /* ReportProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportProvider.swift; sourceTree = "<group>"; };
 		E63D03319CC4F904CCC5CD16 /* TimelineStoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineStoryView.swift; sourceTree = "<group>"; };
 		E926E56AF0C5AC3845365E0B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -207,6 +209,7 @@
 				6001B46BF936326DB0A8E05F /* FileChangeMonitor.swift */,
 				82E5E065853DA6414A6D0640 /* FileChangePolicy.swift */,
 				5E1D78DB64B94DF82A79A205 /* ReportGenerator.swift */,
+				D7328BD3737AB18DFBC2FE51 /* ReportProvider.swift */,
 				B3D98FFE8059C77FF7A49E1E /* ScreenTextReader.swift */,
 				29A16E9166B8F30C7609ED57 /* SyncEngine.swift */,
 			);
@@ -344,6 +347,7 @@
 				BE4804BEED7D75503FDF94AE /* PreferencesView.swift in Sources */,
 				3B30D494D9C9ECC62D46746E /* Report.swift in Sources */,
 				BF7B56B0DF52B0177C2A1967 /* ReportGenerator.swift in Sources */,
+				F3CEDC106132D6257BA49E48 /* ReportProvider.swift in Sources */,
 				014453FE8098926F49B91509 /* ReportsView.swift in Sources */,
 				DA2D0C248E08004A1E2CEA4E /* ScreenTextReader.swift in Sources */,
 				5E4134C688B37CE9E4CB06DC /* SyncEngine.swift in Sources */,

@@ -120,40 +120,134 @@ struct PreferencesView: View {
 
     private var reports: some View {
         Form {
-            Section("Codex CLI") {
-                LabeledContent("Status") {
-                    if let executable = model.codexExecutable {
-                        StatusPill(text: "Found", icon: "checkmark.circle.fill", tint: .green)
-                            .help(executable.path)
-                    } else {
-                        StatusPill(text: "Not Found", icon: "xmark.circle.fill", tint: .red)
-                    }
-                }
-
-                LabeledContent("Executable") {
-                    Text(model.codexExecutable?.path ?? "Not detected")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
-
-                HStack(spacing: 8) {
-                    Button("Choose Executable…", action: chooseCodex)
-                    if !model.codexPath.isEmpty {
-                        Button("Use Auto-Detected") { model.selectCodex(at: "") }
-                    }
-                }
-
-                Toggle("Generate reports with Codex", isOn: Binding(
+            Section("AI Provider") {
+                Toggle("Enable automatic AI reports", isOn: Binding(
                     get: { model.codexEnabled }, set: model.setCodexEnabled
                 ))
-                .disabled(model.codexExecutable == nil && !model.codexEnabled)
 
-                Text("Uses your existing Codex CLI login (`codex login`) in read-only ephemeral mode with tools and web search disabled. Screenshots and the database stay on this Mac.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Picker("Provider", selection: Binding(
+                    get: { model.reportProviderKind },
+                    set: { model.switchReportProvider($0) }
+                )) {
+                    ForEach(ReportProviderKind.allCases) { kind in
+                        Text(kind.title).tag(kind)
+                    }
+                }
+
+                LabeledContent("Status") {
+                    if model.isProviderReady {
+                        StatusPill(text: "Ready · \(model.activeProviderLabel)", icon: "checkmark.circle.fill", tint: .green)
+                    } else if model.reportProviderKind.isCLI {
+                        StatusPill(text: "Executable Not Found", icon: "xmark.circle.fill", tint: .red)
+                    } else {
+                        StatusPill(text: "Configuration Needed", icon: "exclamationmark.triangle.fill", tint: .orange)
+                    }
+                }
+
+                if model.reportProviderKind.isCLI {
+                    LabeledContent("Executable") {
+                        Text(model.activeCLIExecutable?.path ?? "Not detected")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Choose Executable…", action: chooseCLIExecutable)
+                        if model.hasActiveCLIOverride {
+                            Button("Use Auto-Detected") { model.selectCLIExecutable(at: "") }
+                        }
+                    }
+
+                    LabeledContent("Model (Optional)") {
+                        TextField("CLI default", text: $model.reportModel)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 260)
+                            .onSubmit { model.saveReportSettings() }
+                    }
+
+                    Text(cliDescription(for: model.reportProviderKind))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    if model.reportProviderKind == .openAICompatible {
+                        LabeledContent("Quick Presets") {
+                            HStack(spacing: 6) {
+                                ForEach(OpenAIPreset.presets) { preset in
+                                    Button(preset.name) {
+                                        model.applyOpenAIPreset(preset)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+
+                    LabeledContent("Base URL") {
+                        TextField(model.reportProviderKind.defaultBaseURL, text: $model.reportBaseURL)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                            .onSubmit { model.saveReportSettings() }
+                    }
+
+                    LabeledContent("Model") {
+                        TextField(model.reportProviderKind.defaultModel, text: $model.reportModel)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                            .onSubmit { model.saveReportSettings() }
+                    }
+
+                    LabeledContent("API Key") {
+                        SecureField(model.reportProviderKind == .openAICompatible ? "Stored in Keychain (optional for local Ollama)" : "Stored securely in macOS Keychain",
+                                    text: $model.reportAPIKey)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { model.saveReportSettings() }
+                    }
+
+                    Text("API keys are stored securely in macOS Keychain (never in UserDefaults). Screenshots and your SQLite database always stay on this Mac.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        model.saveReportSettings()
+                    } label: {
+                        Text("Save Provider")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        model.testReportProvider()
+                    } label: {
+                        if model.testingProvider {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("Testing…")
+                            }
+                        } else {
+                            Label("Test Connection", systemImage: "bolt.horizontal.circle")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.testingProvider)
+                }
+
+                if let testMsg = model.providerTestMessage {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: model.providerTestSuccess == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(model.providerTestSuccess == true ? .green : .orange)
+                        Text(testMsg)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                }
 
                 if let message = model.statusMessage {
                     HStack {
@@ -182,17 +276,17 @@ struct PreferencesView: View {
                     } label: {
                         Label("Generate Last Hour", systemImage: "sparkles")
                     }
-                    .disabled(!model.codexEnabled || model.generating)
+                    .disabled(!model.codexEnabled || model.generating || !model.isProviderReady)
 
                     Button {
                         model.generateManualDayReport()
                     } label: {
                         Label("Summarize Selected Day", systemImage: "sun.max")
                     }
-                    .disabled(!model.codexEnabled || model.generating)
+                    .disabled(!model.codexEnabled || model.generating || !model.isProviderReady)
 
                     Button("Retry Pending", action: model.retryReports)
-                        .disabled(!model.codexEnabled || model.generating)
+                        .disabled(!model.codexEnabled || model.generating || !model.isProviderReady)
                 }
             }
         }
@@ -482,15 +576,28 @@ struct PreferencesView: View {
         }
     }
 
-    private func chooseCodex() {
+    private func cliDescription(for kind: ReportProviderKind) -> String {
+        switch kind {
+        case .codexCLI:
+            "Uses your existing `codex login` session in read-only ephemeral mode with tools and web search disabled."
+        case .claudeCLI:
+            "Uses your existing `claude` CLI login in restricted `--print` mode with tools disabled and no saved session."
+        case .agyCLI:
+            "Uses your existing `agy login` session in sandboxed read-only `--print` mode with slash commands disabled."
+        default:
+            ""
+        }
+    }
+
+    private func chooseCLIExecutable() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.prompt = "Choose"
-        panel.directoryURL = model.codexExecutable?.deletingLastPathComponent()
+        panel.directoryURL = model.activeCLIExecutable?.deletingLastPathComponent()
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            model.selectCodex(at: url.path)
+            model.selectCLIExecutable(at: url.path)
         }
     }
 
