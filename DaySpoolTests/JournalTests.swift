@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SQLite3
 import XCTest
 @testable import DaySpool
 
@@ -359,6 +360,104 @@ final class JournalTests: XCTestCase {
         } else {
             XCTFail("Expected Xcode activity block third")
         }
+    }
+
+    func testStructuredOCRSeparatesHeaderSidebarMainAndFiltersNoise() {
+        let obs: [ScreenTextReader.Observation] = [
+            // Top window bar
+            .init(text: "T3 Code", boundingBox: CGRect(x: 0.04, y: 0.94, width: 0.08, height: 0.025), confidence: 0.98),
+            .init(text: "dayspool / main", boundingBox: CGRect(x: 0.30, y: 0.94, width: 0.16, height: 0.025), confidence: 0.96),
+            // Low-confidence icon noise & lone arrow
+            .init(text: "←", boundingBox: CGRect(x: 0.13, y: 0.94, width: 0.015, height: 0.02), confidence: 0.9),
+            .init(text: "孕", boundingBox: CGRect(x: 0.02, y: 0.78, width: 0.015, height: 0.02), confidence: 0.42),
+            .init(text: "品", boundingBox: CGRect(x: 0.02, y: 0.70, width: 0.015, height: 0.02), confidence: 0.45),
+            // Left sidebar items (x in 0.04...0.20)
+            .init(text: "Working", boundingBox: CGRect(x: 0.04, y: 0.82, width: 0.10, height: 0.025), confidence: 0.95),
+            .init(text: "youtube运营", boundingBox: CGRect(x: 0.04, y: 0.78, width: 0.14, height: 0.025), confidence: 0.95),
+            .init(text: "vupilo 主会话", boundingBox: CGRect(x: 0.04, y: 0.70, width: 0.14, height: 0.025), confidence: 0.95),
+            .init(text: "dayspool", boundingBox: CGRect(x: 0.04, y: 0.62, width: 0.12, height: 0.025), confidence: 0.95),
+            // Main pane (x in 0.28...0.90), including two boxes on the same visual line
+            .init(text: "Structured OCR", boundingBox: CGRect(x: 0.28, y: 0.80, width: 0.20, height: 0.03), confidence: 0.99),
+            .init(text: "Plan A", boundingBox: CGRect(x: 0.50, y: 0.802, width: 0.10, height: 0.03), confidence: 0.99),
+            .init(text: "Separate header, sidebar, and main content cleanly.", boundingBox: CGRect(x: 0.28, y: 0.72, width: 0.58, height: 0.028), confidence: 0.98),
+            .init(text: "Keep SQLite search backwards compatible.", boundingBox: CGRect(x: 0.28, y: 0.65, width: 0.52, height: 0.028), confidence: 0.97)
+        ]
+
+        let structured = ScreenTextReader.structure(obs)
+        XCTAssertEqual(structured.header, ["T3 Code dayspool / main"])
+        XCTAssertEqual(structured.sidebar, ["Working", "youtube运营", "vupilo 主会话", "dayspool"])
+        XCTAssertEqual(structured.main, [
+            "Structured OCR Plan A",
+            "Separate header, sidebar, and main content cleanly.",
+            "Keep SQLite search backwards compatible."
+        ])
+        XCTAssertTrue(structured.secondary.isEmpty)
+        XCTAssertFalse(structured.searchableBody.contains("孕"))
+        XCTAssertFalse(structured.searchableBody.contains("品"))
+        XCTAssertTrue(structured.searchableBody.hasPrefix("Structured OCR Plan A"))
+        XCTAssertTrue(structured.reportSummaryText.contains("Structured OCR Plan A"))
+        XCTAssertFalse(structured.reportSummaryText.contains("youtube运营"))
+
+        // Changing only sidebar unread badge does not change contentDedupeKey
+        var badgeChanged = obs
+        badgeChanged.append(.init(text: "3 unread", boundingBox: CGRect(x: 0.04, y: 0.54, width: 0.10, height: 0.025), confidence: 0.95))
+        let second = ScreenTextReader.structure(badgeChanged)
+        XCTAssertEqual(structured.contentDedupeKey, second.contentDedupeKey)
+    }
+
+    func testStructuredOCRPreservesSingleColumnDocumentWithoutFalseSidebar() {
+        let obs: [ScreenTextReader.Observation] = [
+            .init(text: "Swift Concurrency Guide", boundingBox: CGRect(x: 0.08, y: 0.82, width: 0.45, height: 0.04), confidence: 0.99),
+            .init(text: "Actors isolate mutable state across concurrent tasks in Swift.", boundingBox: CGRect(x: 0.08, y: 0.72, width: 0.78, height: 0.03), confidence: 0.98),
+            .init(text: "Use Sendable types when crossing isolation boundaries safely.", boundingBox: CGRect(x: 0.08, y: 0.64, width: 0.76, height: 0.03), confidence: 0.98),
+            .init(text: "Avoid blocking the cooperative thread pool with synchronous I/O.", boundingBox: CGRect(x: 0.08, y: 0.56, width: 0.80, height: 0.03), confidence: 0.98)
+        ]
+
+        let structured = ScreenTextReader.structure(obs)
+        XCTAssertTrue(structured.sidebar.isEmpty)
+        XCTAssertEqual(structured.main.count, 4)
+        XCTAssertEqual(structured.main.first, "Swift Concurrency Guide")
+    }
+
+    func testJournalStoreMigratesLegacyEventsTableAndRoundTripsStructuredOCR() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-legacy-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        // Create a legacy 9-column events table (without `meta`) and seed one plain-text OCR row.
+        var rawDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(tempURL.path, &rawDB), SQLITE_OK)
+        let createSQL = """
+            CREATE TABLE events (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL,
+                bundle TEXT NOT NULL, app TEXT NOT NULL, window TEXT NOT NULL, body TEXT NOT NULL,
+                session TEXT REFERENCES events(id) ON DELETE CASCADE
+            );
+            INSERT INTO events VALUES ('legacy-ocr', 'ocr', 1700000000, 1700000000, 'com.test', 'TestApp', 'Win', 'Legacy plain text', NULL);
+            """
+        XCTAssertEqual(sqlite3_exec(rawDB, createSQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        let store = try JournalStore(path: tempURL.path)
+        let legacy = try XCTUnwrap(store.event(id: "legacy-ocr"))
+        XCTAssertEqual(legacy.body, "Legacy plain text")
+        XCTAssertNil(legacy.structuredOCR)
+
+        let structured = StructuredOCR(header: ["Header"], sidebar: ["Thread 1"], main: ["Actual conversation line"])
+        let now = Date(timeIntervalSince1970: 1700000100)
+        let modern = JournalEvent(id: "modern-ocr", kind: .ocr, start: now, bundleID: "com.test",
+                                  appName: "TestApp", window: "Win", body: structured.searchableBody,
+                                  meta: structured.encodedJSON())
+        try store.insert(modern)
+
+        let loaded = try XCTUnwrap(store.event(id: "modern-ocr"))
+        XCTAssertEqual(loaded.structuredOCR, structured)
+
+        let period = ReportPeriod(kind: .hour, start: Date(timeIntervalSince1970: 1699999000),
+                                  end: Date(timeIntervalSince1970: 1700001000))
+        let evidence = try store.evidence(for: period)
+        let evidenceModern = try XCTUnwrap(evidence.first(where: { $0.id == "modern-ocr" }))
+        XCTAssertEqual(evidenceModern.structuredOCR, structured)
     }
 
     private var utcCalendar: Calendar {

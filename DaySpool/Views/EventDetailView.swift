@@ -16,6 +16,8 @@ struct EventDetailView: View {
 
                 if let change = event.fileChange {
                     fileDetailsCard(change)
+                } else if let ocr = event.structuredOCR {
+                    structuredOCRCard(ocr)
                 } else if !event.body.isEmpty {
                     contentCard(title: event.kind == .edit ? "Captured Text Edit" : "Recognized Screen Text",
                                 text: event.body,
@@ -103,6 +105,19 @@ struct EventDetailView: View {
                     }
                 }
 
+                if let deviceName = event.deviceName, !deviceName.isEmpty {
+                    Divider().frame(height: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Device")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        Label(deviceName, systemImage: "laptopcomputer")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
                 if !event.bundleID.isEmpty && event.bundleID != "local.files" {
                     Divider().frame(height: 24)
                     VStack(alignment: .leading, spacing: 2) {
@@ -182,6 +197,27 @@ struct EventDetailView: View {
 
     // MARK: - Text / OCR Content Card
 
+    private func structuredOCRCard(_ ocr: StructuredOCR) -> some View {
+        let primary = ocr.primaryText
+        return SurfaceCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Recognized Screen Text", systemImage: event.kind.icon)
+                        .font(.headline)
+                        .foregroundStyle(event.kind.tint)
+                    StatusPill(text: "Structured", tint: event.kind.tint)
+                    Spacer()
+                    Text("\(primary.count) chars")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    CopyButton(text: primary)
+                }
+                Divider()
+                StructuredOCRBodyView(ocr: ocr, font: .body)
+            }
+        }
+    }
+
     private func contentCard(title: String, text: String, tint: Color) -> some View {
         SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
@@ -234,10 +270,12 @@ struct EventDetailView: View {
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 if !child.body.isEmpty {
-                                    CopyButton(text: child.body)
+                                    CopyButton(text: child.structuredOCR?.primaryText ?? child.body)
                                 }
                             }
-                            if !child.body.isEmpty {
+                            if let ocr = child.structuredOCR {
+                                StructuredOCRBodyView(ocr: ocr, font: .callout)
+                            } else if !child.body.isEmpty {
                                 Text(verbatim: child.body)
                                     .font(.callout)
                                     .textSelection(.enabled)
@@ -278,5 +316,89 @@ struct EventDetailView: View {
             }
         }
         .padding(.top, 4)
+    }
+}
+
+struct StructuredOCRBodyView: View {
+    let ocr: StructuredOCR
+    var font: Font = .caption
+    @State private var showChrome = false
+
+    private var chromeLineCount: Int {
+        ocr.header.count + ocr.sidebar.count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !ocr.main.isEmpty {
+                Text(verbatim: ocr.main.joined(separator: "\n"))
+                    .font(font)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .lineSpacing(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if !ocr.secondary.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Secondary Pane")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                    Text(verbatim: ocr.secondary.joined(separator: "\n"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .lineSpacing(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.top, ocr.main.isEmpty ? 0 : 4)
+            }
+
+            if chromeLineCount > 0 {
+                if ocr.main.isEmpty && ocr.secondary.isEmpty {
+                    chromeContent
+                } else {
+                    DisclosureGroup(isExpanded: $showChrome) {
+                        chromeContent
+                            .padding(.top, 6)
+                    } label: {
+                        Text("Window Chrome · \(chromeLineCount) \(chromeLineCount == 1 ? "line" : "lines")")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        }
+    }
+
+    private var chromeContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !ocr.header.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Header")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                    Text(verbatim: ocr.header.joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if !ocr.sidebar.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Sidebar")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                    Text(verbatim: ocr.sidebar.joined(separator: "\n"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct WelcomeView: View {
@@ -9,21 +10,29 @@ struct WelcomeView: View {
             VStack(spacing: 26) {
                 // Hero
                 VStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(red: 0.24, green: 0.48, blue: 0.96), Color(red: 0.45, green: 0.34, blue: 0.92)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
+                    if let appIcon = NSApp.applicationIconImage {
+                        Image(nsImage: appIcon)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 88, height: 88)
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color(red: 0.24, green: 0.48, blue: 0.96), Color(red: 0.45, green: 0.34, blue: 0.92)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
                                 )
-                            )
-                            .frame(width: 72, height: 72)
-                            .shadow(color: Color.accentColor.opacity(0.28), radius: 14, y: 6)
+                                .frame(width: 72, height: 72)
+                                .shadow(color: Color.accentColor.opacity(0.28), radius: 14, y: 6)
 
-                        Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
-                            .font(.system(size: 32, weight: .semibold))
-                            .foregroundStyle(.white)
+                            Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                                .font(.system(size: 32, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
                     }
 
                     Text("Welcome to DaySpool")

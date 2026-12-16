@@ -46,6 +46,10 @@ struct ActivityBlock: Identifiable, Equatable, Sendable {
         sessions + edits + ocrs
     }
 
+    var primaryDeviceName: String? {
+        sessions.compactMap(\.deviceName).first { !$0.isEmpty }
+    }
+
     /// Clean single-line preview of what the user actually wrote in this block.
     var primaryTypedPreview: String? {
         guard !edits.isEmpty else { return nil }
@@ -163,8 +167,9 @@ enum TimelineStoryBuilder {
 
             if var last = merged.last {
                 let lastKey = last.bundleID.isEmpty ? last.appName : last.bundleID
+                let sameDevice = last.sessions.last?.deviceID == session.deviceID
                 let gap = session.start.timeIntervalSince(last.end)
-                if lastKey == appKey && gap <= mergeGap {
+                if lastKey == appKey && sameDevice && gap <= mergeGap {
                     last.end = max(last.end, sessionEnd)
                     last.activeDuration += max(0, sessionEnd.timeIntervalSince(session.start))
                     last.sessions.append(session)

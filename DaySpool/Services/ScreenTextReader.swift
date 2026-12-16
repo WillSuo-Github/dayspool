@@ -3,9 +3,17 @@ import ScreenCaptureKit
 import Vision
 
 enum ScreenTextReader {
+    struct Observation: Equatable, Sendable {
+        let text: String
+        /// Normalized Vision coordinates (origin at bottom-left, x/y in 0...1).
+        let boundingBox: CGRect
+        let confidence: Float
+    }
+
     struct Snapshot {
         let fingerprint: Data?
-        let text: String
+        let structured: StructuredOCR
+        var text: String { structured.searchableBody }
     }
 
     static func read(pid: pid_t, target: FocusedWindow, previous: Data?) async throws -> Snapshot? {
@@ -54,12 +62,16 @@ enum ScreenTextReader {
             try Task.checkCancellation()
             let fingerprint = Self.fingerprint(image)
             if let fingerprint, fingerprint == previous { return nil }
-            return Snapshot(fingerprint: fingerprint, text: try recognizeText(in: image))
+            return Snapshot(fingerprint: fingerprint, structured: try recognize(in: image))
         }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
 
     static func recognizeText(in image: CGImage) throws -> String {
+        try recognize(in: image).searchableBody
+    }
+
+    static func recognize(in image: CGImage) throws -> StructuredOCR {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         let supported = (try? request.supportedRecognitionLanguages()) ?? []
@@ -67,8 +79,190 @@ enum ScreenTextReader {
         if !desired.isEmpty { request.recognitionLanguages = desired }
         request.usesLanguageCorrection = false
         try VNImageRequestHandler(cgImage: image).perform([request])
-        return String((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-            .joined(separator: "\n").prefix(8_000))
+        let observations: [Observation] = (request.results ?? []).compactMap { item in
+            guard let candidate = item.topCandidates(1).first else { return nil }
+            return Observation(text: candidate.string, boundingBox: item.boundingBox, confidence: candidate.confidence)
+        }
+        return structure(observations)
+    }
+
+    /// Reconstructs clean semantic regions (`header`, `sidebar`, `main`, `secondary`) from Vision boxes.
+    static func structure(_ observations: [Observation]) -> StructuredOCR {
+        let clean = observations.compactMap { item -> Observation? in
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !isLikelyNoise(trimmed, box: item.boundingBox, confidence: item.confidence) else {
+                return nil
+            }
+            return Observation(text: trimmed, boundingBox: item.boundingBox, confidence: item.confidence)
+        }
+        guard !clean.isEmpty else { return StructuredOCR() }
+
+        // Separate compact top window bar / tab strip when body content exists below it.
+        let hasBodyBelowHeader = clean.contains { $0.boundingBox.midY < 0.91 }
+        var headerObs: [Observation] = []
+        var bodyObs: [Observation] = []
+        for obs in clean {
+            if hasBodyBelowHeader && obs.boundingBox.midY >= 0.915 && obs.boundingBox.height <= 0.055 {
+                headerObs.append(obs)
+            } else {
+                bodyObs.append(obs)
+            }
+        }
+
+        // Detect a true vertical gutter separating a left sidebar from main content.
+        var sidebarObs: [Observation] = []
+        var remainingObs = bodyObs
+        if let splitX = findColumnGutter(in: bodyObs, range: 0.14...0.34, minLeftCount: 3, minRightCount: 2, leftMustBeNarrower: true) {
+            sidebarObs = bodyObs.filter { $0.boundingBox.midX < splitX }
+            remainingObs = bodyObs.filter { $0.boundingBox.midX >= splitX }
+        }
+
+        // Optionally detect a right inspector/secondary pane when a clear vertical gutter exists.
+        var mainObs = remainingObs
+        var secondaryObs: [Observation] = []
+        if let rightSplitX = findColumnGutter(in: remainingObs, range: 0.66...0.86, minLeftCount: 3, minRightCount: 3, leftMustBeNarrower: false) {
+            let leftCandidate = remainingObs.filter { $0.boundingBox.midX < rightSplitX }
+            let rightCandidate = remainingObs.filter { $0.boundingBox.midX >= rightSplitX }
+            let leftChars = leftCandidate.reduce(0) { $0 + $1.text.count }
+            let rightChars = rightCandidate.reduce(0) { $0 + $1.text.count }
+            if leftChars >= rightChars {
+                mainObs = leftCandidate
+                secondaryObs = rightCandidate
+            }
+        }
+
+        return StructuredOCR(
+            header: capLines(mergeLines(headerObs), maxChars: 500),
+            sidebar: capLines(mergeLines(sidebarObs), maxChars: 1_200),
+            main: capLines(mergeLines(mainObs), maxChars: 5_000),
+            secondary: capLines(mergeLines(secondaryObs), maxChars: 1_500)
+        )
+    }
+
+    private static func isLikelyNoise(_ text: String, box: CGRect, confidence: Float) -> Bool {
+        if confidence < 0.30 { return true }
+        let scalars = text.unicodeScalars
+        let hasAlphaNum = scalars.contains { CharacterSet.alphanumerics.contains($0) }
+        // Drop lone decorative symbols/arrows/pipes (e.g. "←", "〔", "•", "|").
+        if !hasAlphaNum && text.count <= 2 { return true }
+        // Drop tiny low-confidence icon hallucinations (e.g. sidebar icons misread as "孕", "品", "oL").
+        if text.count <= 2 && confidence < 0.65 && box.width < 0.03 && box.height < 0.035 {
+            return true
+        }
+        return false
+    }
+
+    private static func findColumnGutter(
+        in observations: [Observation],
+        range: ClosedRange<CGFloat>,
+        minLeftCount: Int,
+        minRightCount: Int,
+        leftMustBeNarrower: Bool
+    ) -> CGFloat? {
+        guard observations.count >= minLeftCount + minRightCount else { return nil }
+        let tolerance: CGFloat = 0.012
+        var bestX: CGFloat?
+        var bestScore: CGFloat = -1
+
+        var candidate = range.lowerBound
+        while candidate <= range.upperBound + 0.0001 {
+            var leftCount = 0
+            var rightCount = 0
+            var crossing = 0
+            var leftMinY: CGFloat = 1, leftMaxY: CGFloat = 0
+            var rightSpan: CGFloat = 0
+            var leftSpan: CGFloat = 0
+
+            for obs in observations {
+                let box = obs.boundingBox
+                if box.maxX <= candidate + tolerance {
+                    leftCount += 1
+                    leftMinY = min(leftMinY, box.minY)
+                    leftMaxY = max(leftMaxY, box.maxY)
+                    leftSpan = max(leftSpan, box.maxX)
+                } else if box.minX >= candidate - tolerance {
+                    rightCount += 1
+                    rightSpan = max(rightSpan, box.maxX - candidate)
+                } else {
+                    crossing += 1
+                }
+            }
+
+            let maxAllowedCross = max(1, observations.count / 12)
+            let verticalStack = leftMaxY - leftMinY
+            let widthOK = !leftMustBeNarrower || (rightSpan > leftSpan * 0.9)
+
+            if leftCount >= minLeftCount &&
+                rightCount >= minRightCount &&
+                crossing <= maxAllowedCross &&
+                verticalStack >= 0.14 &&
+                widthOK {
+                // Prefer cleaner gutters (fewer crossings) with balanced vertical coverage.
+                let score = CGFloat(leftCount + rightCount) - CGFloat(crossing * 12) + verticalStack * 10
+                if score > bestScore {
+                    bestScore = score
+                    bestX = candidate
+                }
+            }
+            candidate += 0.01
+        }
+        return bestX
+    }
+
+    private static func mergeLines(_ observations: [Observation]) -> [String] {
+        guard !observations.isEmpty else { return [] }
+        // Sort top-to-bottom (higher midY first), then left-to-right.
+        let sorted = observations.sorted { lhs, rhs in
+            let yDiff = abs(lhs.boundingBox.midY - rhs.boundingBox.midY)
+            let threshold = max(lhs.boundingBox.height, rhs.boundingBox.height) * 0.5
+            if yDiff <= threshold {
+                return lhs.boundingBox.minX < rhs.boundingBox.minX
+            }
+            return lhs.boundingBox.midY > rhs.boundingBox.midY
+        }
+
+        var rows: [[Observation]] = []
+        for obs in sorted {
+            if let lastRow = rows.last, let anchor = lastRow.first {
+                let avgMidY = lastRow.reduce(CGFloat(0)) { $0 + $1.boundingBox.midY } / CGFloat(lastRow.count)
+                let rowHeight = max(anchor.boundingBox.height, obs.boundingBox.height)
+                if abs(obs.boundingBox.midY - avgMidY) <= max(0.012, rowHeight * 0.55) {
+                    rows[rows.count - 1].append(obs)
+                    continue
+                }
+            }
+            rows.append([obs])
+        }
+
+        var lines: [String] = []
+        var previous = ""
+        for row in rows {
+            let ordered = row.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+            let joined = ordered.map(\.text).joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !joined.isEmpty, joined != previous else { continue }
+            lines.append(joined)
+            previous = joined
+        }
+        return lines
+    }
+
+    private static func capLines(_ lines: [String], maxChars: Int) -> [String] {
+        var result: [String] = []
+        var total = 0
+        for line in lines {
+            let cost = line.count + (result.isEmpty ? 0 : 1)
+            if total + cost > maxChars {
+                let remaining = maxChars - total - (result.isEmpty ? 0 : 1)
+                if remaining > 24 {
+                    result.append(String(line.prefix(remaining)))
+                }
+                break
+            }
+            result.append(line)
+            total += cost
+        }
+        return result
     }
 
     private static func fingerprint(_ image: CGImage) -> Data? {

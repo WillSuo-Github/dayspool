@@ -471,9 +471,10 @@ final class CaptureCoordinator {
                 }
                 self.lastFingerprint = snapshot.fingerprint
                 let trimmed = snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, trimmed != self.lastOCR else { return }
-                self.lastOCR = trimmed
-                self.insertContent(trimmed, kind: .ocr, at: date, session: session)
+                let dedupeKey = snapshot.structured.contentDedupeKey
+                guard !trimmed.isEmpty, !dedupeKey.isEmpty, dedupeKey != self.lastOCR else { return }
+                self.lastOCR = dedupeKey
+                self.insertContent(trimmed, kind: .ocr, at: date, session: session, meta: snapshot.structured.encodedJSON())
                 self.fixtureStage("ocr", "submitted OCR text to journal")
             } catch {
                 // Windows may disappear between enumeration and capture; try again on the next sample.
@@ -482,9 +483,9 @@ final class CaptureCoordinator {
         }
     }
 
-    private func insertContent(_ body: String, kind: EventKind, at date: Date, session: JournalEvent) {
+    private func insertContent(_ body: String, kind: EventKind, at date: Date, session: JournalEvent, meta: String? = nil) {
         let event = JournalEvent(kind: kind, start: date, bundleID: session.bundleID, appName: session.appName,
-                                 window: session.window, body: body, sessionID: session.id)
+                                 window: session.window, body: body, sessionID: session.id, meta: meta)
         do { try store.insert(event); onChange() } catch { onError("Could not save captured content.") }
     }
 

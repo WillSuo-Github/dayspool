@@ -5,21 +5,49 @@ import UniformTypeIdentifiers
 struct PreferencesView: View {
     @Bindable var model: DaySpoolModel
     @State private var confirmingClear = false
+    @State private var confirmingRegenerateKey = false
+    @State private var showImportKeyField = false
+    @State private var importKeyText = ""
+    @State private var copiedSyncKey = false
 
     var body: some View {
         TabView {
             capture.tabItem { Label("Capture", systemImage: "record.circle") }
             reports.tabItem { Label("AI Reports", systemImage: "sparkles") }
+            sync.tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath.circle") }
             data.tabItem { Label("Privacy & Data", systemImage: "externaldrive") }
         }
         .padding(14)
-        .frame(width: 650, height: 550)
+        .frame(width: 670, height: 590)
     }
 
     // MARK: - Capture Tab
 
     private var capture: some View {
         Form {
+            Section("Startup") {
+                Toggle("Launch DaySpool at login", isOn: Binding(
+                    get: { model.launchAtLogin },
+                    set: { model.setLaunchAtLogin($0) }
+                ))
+                if model.launchAtLoginRequiresApproval {
+                    HStack(spacing: 8) {
+                        StatusPill(text: "Approval Required", icon: "exclamationmark.triangle.fill", tint: .orange)
+                        Text("Allow DaySpool in System Settings → Login Items.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Login Items", action: model.openLoginItemsSettings)
+                            .controlSize(.small)
+                    }
+                }
+                if let error = model.launchAtLoginError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
             Section("Permissions") {
                 LabeledContent(AccessibilityReader.permissionName) {
                     HStack(spacing: 8) {
@@ -172,6 +200,211 @@ struct PreferencesView: View {
         .onChange(of: model.reportLanguage) { model.saveReportSettings() }
     }
 
+    // MARK: - Sync Tab
+
+    private var sync: some View {
+        Form {
+            Section("Encrypted Folder Sync") {
+                Toggle("Enable multi-device folder sync", isOn: Binding(
+                    get: { model.syncEnabled },
+                    set: { model.setSyncEnabled($0) }
+                ))
+
+                LabeledContent("Status") {
+                    HStack(spacing: 8) {
+                        if model.syncing {
+                            ProgressView().controlSize(.small)
+                            Text("Syncing…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if model.syncEnabled {
+                            StatusPill(text: "Active", icon: "checkmark.circle.fill", tint: .green)
+                        } else if !model.syncHasKey {
+                            StatusPill(text: "Key Required", icon: "key.fill", tint: .orange)
+                        } else if model.syncFolderPath.isEmpty {
+                            StatusPill(text: "Folder Needed", icon: "folder.badge.questionmark", tint: .secondary)
+                        } else {
+                            StatusPill(text: "Off", tint: .secondary)
+                        }
+
+                        if let summary = model.lastSyncSummary {
+                            Text(summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let lastSync = model.lastSyncAt {
+                            Text(lastSync.formatted(date: .omitted, time: .shortened))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+
+                LabeledContent("Sync Folder") {
+                    Text(model.syncFolderPath.isEmpty ? "Not selected" : model.syncFolderPath)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(model.syncFolderPath.isEmpty ? .tertiary : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 8) {
+                    Button("Choose Folder…", action: chooseSyncFolder)
+                    if !model.syncFolderPath.isEmpty {
+                        Button("Reveal in Finder", action: model.revealSyncFolder)
+                        Button("Clear") { model.setSyncFolder("") }
+                    }
+                    Spacer()
+                    Button {
+                        model.syncNow()
+                    } label: {
+                        Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.syncing || model.syncFolderPath.isEmpty || !model.syncHasKey)
+                }
+
+                LabeledContent("This Mac") {
+                    TextField("Device Name", text: $model.syncDeviceName)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 240)
+                        .onSubmit { model.saveSyncScopeSettings() }
+                }
+
+                Text("Pick any folder synced by iCloud Drive, Syncthing, Dropbox, or a mounted NAS. DaySpool never puts journal.sqlite in this folder—each Mac writes only ChaCha20-Poly1305 encrypted per-device delta chunks.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let error = model.syncError {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Dismiss") { model.syncError = nil }
+                            .controlSize(.mini)
+                    }
+                }
+            }
+
+            Section("End-to-End Encryption Key") {
+                LabeledContent("Sync Key") {
+                    HStack(spacing: 8) {
+                        if model.syncHasKey {
+                            StatusPill(text: "Key Ready", icon: "lock.fill", tint: .green)
+                            if let fp = model.syncKeyFingerprint {
+                                Text(fp)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .help("Non-secret key fingerprint. Verify all your Macs show the same fingerprint.")
+                            }
+                        } else {
+                            StatusPill(text: "Not Set", icon: "lock.open", tint: .orange)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button("Generate New Key") {
+                        if model.syncHasKey {
+                            confirmingRegenerateKey = true
+                        } else {
+                            model.generateSyncKey()
+                        }
+                    }
+                    if model.syncHasKey {
+                        Button {
+                            if model.copySyncKeyToPasteboard() {
+                                copiedSyncKey = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                    copiedSyncKey = false
+                                }
+                            }
+                        } label: {
+                            Label(copiedSyncKey ? "Copied" : "Copy Key",
+                                  systemImage: copiedSyncKey ? "checkmark" : "doc.on.doc")
+                        }
+                    }
+                    Button(showImportKeyField ? "Hide Import" : "Import Key…") {
+                        showImportKeyField.toggle()
+                        importKeyText = ""
+                    }
+                }
+
+                if showImportKeyField {
+                    HStack(spacing: 8) {
+                        SecureField("Paste dskey1:… from another Mac", text: $importKeyText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                        Button("Save Key") {
+                            if model.importSyncKey(importKeyText) {
+                                importKeyText = ""
+                                showImportKeyField = false
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(importKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Text("Stored securely in your macOS Keychain. Paste the exact same key on your other Macs so they can decrypt each other's chunks.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("What to Sync") {
+                Toggle("Include typed text edits & screen OCR", isOn: $model.syncIncludeTextAndOCR)
+                Toggle("Include generated AI reports", isOn: $model.syncIncludeReports)
+                Text("App activity & timeline always sync when enabled. Local File Activity stays on this Mac. Private keys, tokens, and passwords are redacted before encryption.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !model.syncPeers.isEmpty {
+                Section("Devices in Sync Folder") {
+                    ForEach(model.syncPeers) { peer in
+                        HStack(spacing: 10) {
+                            Image(systemName: "laptopcomputer")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 6) {
+                                    Text(peer.deviceName)
+                                        .font(.callout.weight(.medium))
+                                    if peer.isCurrentDevice {
+                                        StatusPill(text: "This Mac", tint: .blue)
+                                    }
+                                }
+                                Text("Key \(peer.keyFingerprint) · updated \(peer.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Spacer()
+                            StatusPill(
+                                text: peer.keyMatches ? "Key Match" : "Different Key",
+                                icon: peer.keyMatches ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
+                                tint: peer.keyMatches ? .green : .red
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { model.refreshSyncKeyStatus() }
+        .onChange(of: model.syncIncludeTextAndOCR) { model.saveSyncScopeSettings() }
+        .onChange(of: model.syncIncludeReports) { model.saveSyncScopeSettings() }
+        .confirmationDialog("Replace your existing Sync Key?", isPresented: $confirmingRegenerateKey) {
+            Button("Generate New Key", role: .destructive) { model.generateSyncKey() }
+        } message: {
+            Text("Other Macs using the old key will not be able to decrypt new chunks until you copy the new key over.")
+        }
+    }
+
     // MARK: - Data Tab
 
     private var data: some View {
@@ -233,6 +466,21 @@ struct PreferencesView: View {
     }
 
     // MARK: - Helpers
+
+    private func chooseSyncFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Choose Sync Folder"
+        if !model.syncFolderPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: model.syncFolderPath, isDirectory: true)
+        }
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            model.setSyncFolder(url.path)
+        }
+    }
 
     private func chooseCodex() {
         let panel = NSOpenPanel()

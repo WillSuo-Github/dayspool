@@ -33,6 +33,83 @@ enum EventKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     }
 }
 
+struct StructuredOCR: Codable, Equatable, Sendable {
+    let version: Int
+    let header: [String]
+    let sidebar: [String]
+    let main: [String]
+    let secondary: [String]
+
+    init(version: Int = 1, header: [String] = [], sidebar: [String] = [],
+         main: [String] = [], secondary: [String] = []) {
+        self.version = version
+        self.header = header
+        self.sidebar = sidebar
+        self.main = main
+        self.secondary = secondary
+    }
+
+    var isEmpty: Bool {
+        header.isEmpty && sidebar.isEmpty && main.isEmpty && secondary.isEmpty
+    }
+
+    /// Primary readable content for previews and copy actions.
+    var primaryText: String {
+        var parts: [String] = []
+        if !main.isEmpty { parts.append(main.joined(separator: "\n")) }
+        if !secondary.isEmpty { parts.append(secondary.joined(separator: "\n")) }
+        if !parts.isEmpty { return parts.joined(separator: "\n\n") }
+        let fallback = [header, sidebar].flatMap { $0 }
+        return fallback.joined(separator: "\n")
+    }
+
+    /// Search- and display-friendly text stored in `events.body`.
+    /// Main workspace content always leads so previews and searches prioritize real signal.
+    var searchableBody: String {
+        var sections: [String] = []
+        if !main.isEmpty { sections.append(main.joined(separator: "\n")) }
+        if !secondary.isEmpty { sections.append(secondary.joined(separator: "\n")) }
+        if !header.isEmpty {
+            let line = header.joined(separator: " · ")
+            if !line.isEmpty { sections.append(line) }
+        }
+        if !sidebar.isEmpty {
+            let text = sidebar.joined(separator: "\n")
+            sections.append(sections.isEmpty ? text : "[Sidebar]\n" + text)
+        }
+        return String(sections.joined(separator: "\n\n").prefix(8_000))
+    }
+
+    /// Focused evidence string for AI reports — prioritizes main content and excludes sidebar chrome when main exists.
+    var reportSummaryText: String {
+        var parts: [String] = []
+        if !main.isEmpty { parts.append(main.joined(separator: "\n")) }
+        if !secondary.isEmpty { parts.append(secondary.joined(separator: "\n")) }
+        if parts.isEmpty, !header.isEmpty { parts.append(header.joined(separator: " · ")) }
+        if parts.isEmpty, !sidebar.isEmpty { parts.append(sidebar.joined(separator: "\n")) }
+        return parts.joined(separator: "\n")
+    }
+
+    /// Stable key for deduplicating consecutive snapshots without triggering on sidebar badge churn.
+    var contentDedupeKey: String {
+        let base = !main.isEmpty ? main.joined(separator: "\n") : searchableBody
+        return base.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func encodedJSON() -> String? {
+        guard !isEmpty else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(self) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func decode(from json: String?) -> StructuredOCR? {
+        guard let json, !json.isEmpty else { return nil }
+        return try? JSONDecoder().decode(StructuredOCR.self, from: Data(json.utf8))
+    }
+}
+
 struct JournalEvent: Identifiable, Equatable, Sendable {
     let id: String
     let kind: EventKind
@@ -43,9 +120,14 @@ struct JournalEvent: Identifiable, Equatable, Sendable {
     let window: String
     let body: String
     let sessionID: String?
+    let meta: String?
+    let deviceID: String?
+    let deviceName: String?
 
     init(id: String = UUID().uuidString, kind: EventKind, start: Date, end: Date? = nil,
-         bundleID: String, appName: String, window: String = "", body: String = "", sessionID: String? = nil) {
+         bundleID: String, appName: String, window: String = "", body: String = "",
+         sessionID: String? = nil, meta: String? = nil,
+         deviceID: String? = nil, deviceName: String? = nil) {
         self.id = id
         self.kind = kind
         self.start = start
@@ -55,10 +137,18 @@ struct JournalEvent: Identifiable, Equatable, Sendable {
         self.window = window
         self.body = body
         self.sessionID = sessionID
+        self.meta = meta
+        self.deviceID = deviceID
+        self.deviceName = deviceName
     }
 
     var duration: TimeInterval {
         max(0, end.timeIntervalSince(start))
+    }
+
+    var structuredOCR: StructuredOCR? {
+        guard kind == .ocr else { return nil }
+        return StructuredOCR.decode(from: meta)
     }
 }
 

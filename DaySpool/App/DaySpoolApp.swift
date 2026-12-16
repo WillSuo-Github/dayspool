@@ -153,6 +153,7 @@ final class DaySpoolDelegate: NSObject, NSApplicationDelegate {
 struct MenuBarPopoverView: View {
     let model: DaySpoolModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -287,21 +288,14 @@ struct MenuBarPopoverView: View {
                     .disabled(model.generating)
                 }
 
-                HStack {
-                    SettingsLink {
-                        Label("Settings…", systemImage: "gearshape")
-                            .font(.callout)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 4) {
+                    MenuBarActionRow("Settings…", icon: "gearshape") {
+                        openSettingsWindow()
                     }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
 
-                    Button("Quit") {
+                    MenuBarIconButton(icon: "power", label: "Quit DaySpool", help: "Quit DaySpool (⌘Q)", destructive: true) {
                         NSApp.terminate(nil)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                     .keyboardShortcut("q")
                 }
             }
@@ -312,12 +306,32 @@ struct MenuBarPopoverView: View {
 
     private func openMainWindow() {
         openWindow(id: "journal")
-        NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "journal" }) {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-        }
         dismiss()
+        activateAndFront { $0.identifier?.rawValue == "journal" }
+    }
+
+    private func openSettingsWindow() {
+        openSettings()
+        dismiss()
+        activateAndFront { window in
+            let id = window.identifier?.rawValue ?? ""
+            return id.localizedCaseInsensitiveContains("settings") ||
+                window.title.localizedCaseInsensitiveContains("Settings")
+        }
+    }
+
+    private func activateAndFront(matching predicate: @escaping (NSWindow) -> Bool) {
+        let focus = {
+            NSApp.activate(ignoringOtherApps: true)
+            if let window = NSApp.windows.first(where: predicate) {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.orderFrontRegardless()
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        // Run after MenuBarExtra's popover panel resigns so macOS does not return focus to the previous app.
+        DispatchQueue.main.async(execute: focus)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: focus)
     }
 }
 
@@ -344,7 +358,7 @@ private struct MenuBarActionRow: View {
                 Spacer()
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .frame(height: 28)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(isHovered ? Color.primary.opacity(0.08) : .clear)
@@ -352,6 +366,33 @@ private struct MenuBarActionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct MenuBarIconButton: View {
+    let icon: String
+    let label: String
+    let help: String
+    var destructive = false
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(isHovered && destructive ? .red : .secondary)
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHovered ? (destructive ? Color.red.opacity(0.12) : Color.primary.opacity(0.08)) : .clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .help(help)
         .onHover { isHovered = $0 }
     }
 }

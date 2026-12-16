@@ -322,6 +322,9 @@ struct ActivityBlockDetailView: View {
                         if block.sessions.count > 1 {
                             StatusPill(text: "\(block.sessions.count) segments", tint: .secondary)
                         }
+                        if let device = block.primaryDeviceName {
+                            StatusPill(text: device, icon: "laptopcomputer", tint: .secondary)
+                        }
                     }
 
                     Text(block.appName)
@@ -429,7 +432,7 @@ struct ActivityBlockDetailView: View {
                                     .font(.caption.weight(.medium).monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                CopyButton(text: ocr.body)
+                                CopyButton(text: ocr.structuredOCR?.primaryText ?? ocr.body)
                                 Button(role: .destructive) {
                                     onDeleteEvent(ocr)
                                 } label: {
@@ -439,11 +442,15 @@ struct ActivityBlockDetailView: View {
                                 .buttonStyle(.borderless)
                                 .foregroundStyle(.secondary)
                             }
-                            Text(verbatim: ocr.body)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if let structured = ocr.structuredOCR {
+                                StructuredOCRBodyView(ocr: structured, font: .caption)
+                            } else {
+                                Text(verbatim: ocr.body)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                         .padding(10)
                         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))

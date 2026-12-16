@@ -1,6 +1,6 @@
 import Foundation
 
-enum ReportKind: String, CaseIterable, Identifiable {
+enum ReportKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case hour, day, week
     var id: String { rawValue }
     var title: String {

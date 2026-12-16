@@ -52,7 +52,8 @@ struct ReportGenerator {
                 }
                 let context = Self.redact(event.window.isEmpty ? event.appName : "\(event.appName) / \(event.window)")
                 let duration = event.kind == .activity ? " · \(max(0, Int(end.timeIntervalSince(begin))))s" : ""
-                return ReportInput(detail: "\(begin.formatted(date: .omitted, time: .shortened)) · \(event.kind.rawValue) · \(context)\(duration)\n\(Self.redact(event.body).prefix(400))",
+                let bodyText = event.structuredOCR?.reportSummaryText ?? event.body
+                return ReportInput(detail: "\(begin.formatted(date: .omitted, time: .shortened)) · \(event.kind.rawValue) · \(context)\(duration)\n\(Self.redact(bodyText).prefix(400))",
                                    evidenceIDs: [event.id])
             }
         }
@@ -76,7 +77,7 @@ struct ReportGenerator {
         pattern: #"(?i)-----BEGIN .*PRIVATE KEY|\b(?:authorization|password|passwd|api[ _-]?key|access[ _-]?token|client[ _-]?secret)\s*[:=]|\bbearer\s+\S+|\b(?:sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|AKIA[A-Z0-9]{16})\b|https?://\S+\?\S*(?:token|signature|sig|key|code)="#
     )
 
-    private static func redact(_ text: String) -> String {
+    static func redact(_ text: String) -> String {
         if text.contains("PRIVATE KEY-----") { return "[redacted key material]" }
         return text.components(separatedBy: .newlines).map { line in
             let range = NSRange(line.startIndex..<line.endIndex, in: line)

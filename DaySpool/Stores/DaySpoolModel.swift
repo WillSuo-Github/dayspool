@@ -3,6 +3,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import Observation
+import ServiceManagement
 
 enum SidebarSection: Hashable, Identifiable {
     case overview
@@ -42,6 +43,23 @@ final class DaySpoolModel {
     private(set) var codexEnabled: Bool
     private(set) var codexPath: String
     var reportLanguage: String
+    var syncEnabled: Bool
+    var syncFolderPath: String
+    var syncIncludeTextAndOCR: Bool
+    var syncIncludeReports: Bool
+    var syncDeviceName: String
+    var launchAtLogin = false
+    var launchAtLoginRequiresApproval = false
+    var launchAtLoginError: String?
+
+    // MARK: - Sync Status
+    var syncHasKey = false
+    var syncKeyFingerprint: String?
+    var syncing = false
+    var lastSyncAt: Date?
+    var lastSyncSummary: String?
+    var syncError: String?
+    var syncPeers: [SyncPeerInfo] = []
 
     // MARK: - Live Status & Diagnostics
     var generating = false
@@ -124,6 +142,8 @@ final class DaySpoolModel {
     @ObservationIgnored private var calendar = ReportCalendar.local()
     @ObservationIgnored private var nextQueueScan = Date.distantPast
     @ObservationIgnored private var nextCodexAttempt = Date.distantPast
+    @ObservationIgnored private var nextSyncAt = Date.distantPast
+    @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var codexSince: Date?
     @ObservationIgnored private var currentLimit = 200
     private let pageSize = 200
@@ -152,6 +172,11 @@ final class DaySpoolModel {
         codexPath = defaults.string(forKey: "codexPath") ?? ""
         codexSince = defaults.object(forKey: "codexReportsSince") as? Date
         reportLanguage = defaults.string(forKey: "reportLanguage") ?? "Auto"
+        syncEnabled = defaults.bool(forKey: "syncEnabled")
+        syncFolderPath = defaults.string(forKey: "syncFolderPath") ?? ""
+        syncIncludeTextAndOCR = defaults.object(forKey: "syncIncludeTextAndOCR") as? Bool ?? true
+        syncIncludeReports = defaults.object(forKey: "syncIncludeReports") as? Bool ?? true
+        syncDeviceName = SyncDeviceIdentity.currentDeviceName(defaults: defaults)
         if let zone = defaults.string(forKey: "journalTimeZone").flatMap(TimeZone.init(identifier:)) {
             calendar.timeZone = zone
         }
@@ -189,6 +214,8 @@ final class DaySpoolModel {
                 codexEnabled = true
                 persistReportSettings()
             }
+            configureDefaultLaunchAtLogin()
+            refreshSyncKeyStatus()
             reloadReports()
             scheduleDayAnalyticsReload()
             scheduleJournalReload(debounce: false)
@@ -310,6 +337,18 @@ final class DaySpoolModel {
     func pauseForTermination() {
         capture?.configure(CaptureOptions())
         job?.cancel()
+        syncTask?.cancel()
+        if syncEnabled, !testing, fixtureWindow == nil, let store,
+           !syncFolderPath.isEmpty, let key = SyncKeyStore.loadKey() {
+            let config = SyncConfig(
+                folderURL: URL(fileURLWithPath: syncFolderPath, isDirectory: true),
+                includeTextAndOCR: syncIncludeTextAndOCR,
+                includeReports: syncIncludeReports,
+                key: key,
+                maxChunksPerPass: 2
+            )
+            _ = try? SyncEngine.sync(store: store, config: config)
+        }
     }
 
     func requestAccessibility() {
@@ -337,6 +376,53 @@ final class DaySpoolModel {
     func refreshPermissions() {
         accessibilityGranted = AXIsProcessTrusted()
         screenGranted = CGPreflightScreenCaptureAccess()
+        refreshLaunchAtLoginStatus()
+    }
+
+    // MARK: - Launch at Login
+
+    private func configureDefaultLaunchAtLogin() {
+        guard !testing, fixtureWindow == nil else { return }
+        if !defaults.bool(forKey: "launchAtLoginConfigured") {
+            defaults.set(true, forKey: "launchAtLoginConfigured")
+            if SMAppService.mainApp.status != .enabled {
+                do {
+                    try SMAppService.mainApp.register()
+                } catch {
+                    launchAtLoginError = error.localizedDescription
+                }
+            }
+        }
+        refreshLaunchAtLoginStatus()
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        guard !testing else { return }
+        let status = SMAppService.mainApp.status
+        launchAtLogin = (status == .enabled || status == .requiresApproval)
+        launchAtLoginRequiresApproval = (status == .requiresApproval)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard !testing else { return }
+        defaults.set(true, forKey: "launchAtLoginConfigured")
+        launchAtLoginError = nil
+        do {
+            if enabled {
+                if SMAppService.mainApp.status != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            launchAtLoginError = error.localizedDescription
+        }
+        refreshLaunchAtLoginStatus()
+    }
+
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     func applyCaptureSettings() {
@@ -549,6 +635,171 @@ final class DaySpoolModel {
         }
     }
 
+    // MARK: - Encrypted Folder Sync
+
+    var localDeviceID: String {
+        store?.localDeviceID ?? SyncDeviceIdentity.currentDeviceID(defaults: defaults)
+    }
+
+    func refreshSyncKeyStatus() {
+        guard !testing else { return }
+        if let key = SyncKeyStore.loadKey() {
+            syncHasKey = true
+            syncKeyFingerprint = SyncCrypto.fingerprint(for: key)
+        } else {
+            syncHasKey = false
+            syncKeyFingerprint = nil
+        }
+        refreshSyncPeers()
+    }
+
+    func refreshSyncPeers() {
+        guard !testing, !syncFolderPath.isEmpty else {
+            syncPeers = []
+            return
+        }
+        let url = URL(fileURLWithPath: syncFolderPath, isDirectory: true)
+        let key = SyncKeyStore.loadKey()
+        syncPeers = SyncEngine.discoverPeers(in: url, localDeviceID: localDeviceID, key: key)
+    }
+
+    func generateSyncKey() {
+        guard !testing else { return }
+        do {
+            let key = SyncCrypto.generateKey()
+            try SyncKeyStore.saveKey(key)
+            syncError = nil
+            refreshSyncKeyStatus()
+        } catch {
+            syncError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func importSyncKey(_ encoded: String) -> Bool {
+        guard !testing else { return false }
+        do {
+            let key = try SyncCrypto.decodeKey(encoded)
+            try SyncKeyStore.saveKey(key)
+            syncError = nil
+            refreshSyncKeyStatus()
+            if syncEnabled { syncNow() }
+            return true
+        } catch {
+            syncError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    func copySyncKeyToPasteboard() -> Bool {
+        guard !testing, let key = SyncKeyStore.loadKey() else { return false }
+        let encoded = SyncCrypto.encodeKey(key)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(encoded, forType: .string)
+        return true
+    }
+
+    func setSyncFolder(_ path: String) {
+        syncFolderPath = path
+        defaults.set(path, forKey: "syncFolderPath")
+        if path.isEmpty {
+            syncEnabled = false
+            defaults.set(false, forKey: "syncEnabled")
+        }
+        syncError = nil
+        refreshSyncPeers()
+        if syncEnabled { syncNow() }
+    }
+
+    func setSyncEnabled(_ enabled: Bool) {
+        if enabled {
+            if syncFolderPath.isEmpty {
+                syncError = "Choose a synced folder before enabling sync."
+                syncEnabled = false
+                defaults.set(false, forKey: "syncEnabled")
+                return
+            }
+            if !syncHasKey {
+                syncError = SyncError.missingKey.localizedDescription
+                syncEnabled = false
+                defaults.set(false, forKey: "syncEnabled")
+                return
+            }
+        }
+        syncEnabled = enabled
+        defaults.set(enabled, forKey: "syncEnabled")
+        syncError = nil
+        if enabled { syncNow() }
+    }
+
+    func saveSyncScopeSettings() {
+        defaults.set(syncIncludeTextAndOCR, forKey: "syncIncludeTextAndOCR")
+        defaults.set(syncIncludeReports, forKey: "syncIncludeReports")
+        SyncDeviceIdentity.setDeviceName(syncDeviceName, defaults: defaults)
+        if syncEnabled { syncNow() }
+    }
+
+    func revealSyncFolder() {
+        guard !syncFolderPath.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: syncFolderPath)])
+    }
+
+    func syncNow() {
+        guard !testing, fixtureWindow == nil, let store, !syncing else { return }
+        guard !syncFolderPath.isEmpty else {
+            syncError = "Choose a synced folder first."
+            return
+        }
+        guard let key = SyncKeyStore.loadKey() else {
+            syncHasKey = false
+            syncKeyFingerprint = nil
+            syncError = SyncError.missingKey.localizedDescription
+            return
+        }
+
+        let config = SyncConfig(
+            folderURL: URL(fileURLWithPath: syncFolderPath, isDirectory: true),
+            includeTextAndOCR: syncIncludeTextAndOCR,
+            includeReports: syncIncludeReports,
+            key: key
+        )
+        syncing = true
+        syncError = nil
+        nextSyncAt = Date().addingTimeInterval(60)
+        syncTask = Task { [weak self] in
+            defer { self?.syncing = false }
+            do {
+                let result = try await Task.detached(priority: .utility) {
+                    try SyncEngine.sync(store: store, config: config)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                self.lastSyncAt = result.syncedAt
+                self.syncPeers = result.peers
+                var parts: [String] = []
+                let exportedTotal = result.exportedEvents + result.exportedDeletions + result.exportedReports
+                let importedTotal = result.importedEvents + result.importedDeletions + result.importedReports
+                if exportedTotal > 0 { parts.append("Sent \(exportedTotal)") }
+                if importedTotal > 0 { parts.append("Received \(importedTotal)") }
+                if parts.isEmpty { parts.append("Up to date") }
+                if result.peers.count > 1 { parts.append("\(result.peers.count) devices") }
+                self.lastSyncSummary = parts.joined(separator: " · ")
+                if result.skippedMismatchedChunks > 0 {
+                    self.syncError = "Skipped \(result.skippedMismatchedChunks) chunk(s) encrypted with a different Sync Key."
+                }
+                if result.hadLocalChanges {
+                    self.reloadReports()
+                    self.scheduleJournalReload(debounce: false, resetLimit: false)
+                    self.scheduleDayAnalyticsReload()
+                    self.refreshDatabaseStats()
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.syncError = error.localizedDescription
+            }
+        }
+    }
+
     // MARK: - Async Data Loading
     private func handleLiveSessionUpdate(_ session: JournalEvent?) {
         liveSession = session
@@ -705,6 +956,9 @@ final class DaySpoolModel {
         guard let store, !testing, fixtureWindow == nil else { return }
         let now = Date()
         do {
+            if syncEnabled, !syncing, now >= nextSyncAt {
+                syncNow()
+            }
             if now >= nextQueueScan {
                 try store.enqueueClosed(now: now.addingTimeInterval(-45), calendar: calendar)
                 nextQueueScan = now.addingTimeInterval(20)

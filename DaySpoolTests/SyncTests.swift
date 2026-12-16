@@ -1,0 +1,227 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import DaySpool
+
+final class SyncTests: XCTestCase {
+    func testSyncCryptoKeyRoundTripAndAADAuthentication() throws {
+        let key = SyncCrypto.generateKey()
+        let encoded = SyncCrypto.encodeKey(key)
+        XCTAssertTrue(encoded.hasPrefix("dskey1:"))
+
+        let decoded = try SyncCrypto.decodeKey("  \(encoded)\n")
+        XCTAssertEqual(SyncCrypto.fingerprint(for: key), SyncCrypto.fingerprint(for: decoded))
+        XCTAssertThrowsError(try SyncCrypto.decodeKey("invalid-key")) { error in
+            XCTAssertEqual(error as? SyncError, .invalidKeyFormat)
+        }
+
+        let plaintext = Data("sensitive dayspool payload".utf8)
+        let aad = Data("dayspool.sync.v1|mac-a|000001-abcd1234.dschunk.enc".utf8)
+        let ciphertext = try SyncCrypto.encrypt(plaintext, key: key, aad: aad)
+        XCTAssertNotEqual(ciphertext, plaintext)
+        XCTAssertEqual(try SyncCrypto.decrypt(ciphertext, key: decoded, aad: aad), plaintext)
+
+        // Swapping filename / device AAD or using another key must fail authentication.
+        let wrongAAD = Data("dayspool.sync.v1|mac-b|000001-abcd1234.dschunk.enc".utf8)
+        XCTAssertThrowsError(try SyncCrypto.decrypt(ciphertext, key: decoded, aad: wrongAAD)) { error in
+            XCTAssertEqual(error as? SyncError, .keyMismatchOrCorrupted)
+        }
+        let wrongKey = SyncCrypto.generateKey()
+        XCTAssertThrowsError(try SyncCrypto.decrypt(ciphertext, key: wrongKey, aad: aad)) { error in
+            XCTAssertEqual(error as? SyncError, .keyMismatchOrCorrupted)
+        }
+    }
+
+    func testTwoDevicesSyncEncryptedChunksRedactSecretsAndPropagateUpdates() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-sync-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeA = try JournalStore(path: ":memory:", deviceID: "mac-a", deviceName: "MacBook Pro")
+        let storeB = try JournalStore(path: ":memory:", deviceID: "mac-b", deviceName: "Mac mini")
+        let key = SyncCrypto.generateKey()
+        let config = SyncConfig(folderURL: root, includeTextAndOCR: true, includeReports: true, key: key)
+
+        let t0 = Date(timeIntervalSince1970: 1_765_000_000)
+        let activity = JournalEvent(
+            id: "act-1", kind: .activity, start: t0, end: t0.addingTimeInterval(60),
+            bundleID: "com.apple.dt.Xcode", appName: "Xcode", window: "DaySpool.xcodeproj"
+        )
+        let edit = JournalEvent(
+            id: "edit-1", kind: .edit, start: t0.addingTimeInterval(10),
+            bundleID: "com.apple.dt.Xcode", appName: "Xcode", window: "DaySpool.xcodeproj",
+            body: "Hello from MacBook\nAuthorization: Bearer super-secret-token-999",
+            sessionID: activity.id
+        )
+        let ocrStruct = StructuredOCR(
+            header: ["Xcode"],
+            sidebar: ["SyncEngine.swift"],
+            main: ["Working on E2EE sync", "sk-1234567890abcdef"]
+        )
+        let ocr = JournalEvent(
+            id: "ocr-1", kind: .ocr, start: t0.addingTimeInterval(20),
+            bundleID: "com.apple.dt.Xcode", appName: "Xcode", window: "DaySpool.xcodeproj",
+            body: ocrStruct.searchableBody, sessionID: activity.id, meta: ocrStruct.encodedJSON()
+        )
+        let fileEvent = FileChange(
+            action: .modified,
+            path: "/Users/test/secret.swift",
+            firstSeen: t0.addingTimeInterval(25),
+            lastSeen: t0.addingTimeInterval(25),
+            notifications: 1
+        ).journalEvent
+        try storeA.insertBatch([activity, edit, ocr, fileEvent])
+
+        let period = ReportPeriod(kind: .hour, start: t0, end: t0.addingTimeInterval(3600))
+        try storeA.enqueue(period)
+        try storeA.save(.init(items: [.init(project: "DaySpool", update: "Built E2EE sync", status: .completed, evidenceIDs: [activity.id])]), for: period)
+
+        // Export from Mac A
+        let resA = try SyncEngine.sync(store: storeA, config: config)
+        XCTAssertEqual(resA.exportedEvents, 3) // activity + edit + ocr (file excluded)
+        XCTAssertEqual(resA.exportedReports, 1)
+
+        // Verify on-disk chunk is encrypted ciphertext (no plaintext leakage)
+        let chunksDirA = root.appendingPathComponent("devices/mac-a/chunks", isDirectory: true)
+        let chunkFiles = try FileManager.default.contentsOfDirectory(at: chunksDirA, includingPropertiesForKeys: nil)
+        XCTAssertEqual(chunkFiles.count, 1)
+        let rawBytes = try Data(contentsOf: chunkFiles[0])
+        XCTAssertNil(rawBytes.range(of: Data("Hello from MacBook".utf8)))
+        XCTAssertNil(rawBytes.range(of: Data("super-secret-token-999".utf8)))
+        XCTAssertNil(rawBytes.range(of: Data("DaySpool.xcodeproj".utf8)))
+
+        // Import on Mac B
+        let resB = try SyncEngine.sync(store: storeB, config: config)
+        XCTAssertEqual(resB.importedEvents, 3)
+        XCTAssertEqual(resB.importedReports, 1)
+        XCTAssertEqual(resB.exportedEvents, 0) // Mac B must not re-export Mac A's events
+        XCTAssertEqual(resB.peers.count, 2)
+        XCTAssertTrue(resB.peers.allSatisfy(\.keyMatches))
+
+        // Verify file event was excluded and secrets were redacted
+        XCTAssertNil(try storeB.event(id: fileEvent.id))
+        let syncedActivity = try XCTUnwrap(storeB.event(id: "act-1"))
+        XCTAssertEqual(syncedActivity.deviceID, "mac-a")
+        XCTAssertEqual(syncedActivity.deviceName, "MacBook Pro")
+
+        let syncedEdit = try XCTUnwrap(storeB.event(id: "edit-1"))
+        XCTAssertTrue(syncedEdit.body.contains("Hello from MacBook"))
+        XCTAssertFalse(syncedEdit.body.contains("super-secret-token-999"))
+        XCTAssertTrue(syncedEdit.body.contains("[redacted credential line]"))
+
+        let syncedOCR = try XCTUnwrap(storeB.event(id: "ocr-1"))
+        let decodedOCR = try XCTUnwrap(syncedOCR.structuredOCR)
+        XCTAssertEqual(decodedOCR.main.first, "Working on E2EE sync")
+        XCTAssertFalse(decodedOCR.main.joined(separator: "\n").contains("sk-1234567890abcdef"))
+
+        let syncedReports = try storeB.reports(kind: .hour)
+        XCTAssertEqual(syncedReports.first?.content?.items.first?.update, "Built E2EE sync")
+
+        // Extending session & updating edit body on Mac A propagates to Mac B
+        let extendedEnd = t0.addingTimeInterval(300)
+        try storeA.extend("act-1", to: extendedEnd)
+        try storeA.updateEventBody("edit-1", body: "Updated full sentence", end: extendedEnd)
+
+        let resA2 = try SyncEngine.sync(store: storeA, config: config)
+        XCTAssertEqual(resA2.exportedEvents, 2)
+
+        let resB2 = try SyncEngine.sync(store: storeB, config: config)
+        XCTAssertEqual(resB2.importedEvents, 2)
+        XCTAssertEqual(try storeB.event(id: "act-1")?.end.timeIntervalSince1970 ?? 0, extendedEnd.timeIntervalSince1970, accuracy: 0.5)
+        XCTAssertEqual(try storeB.event(id: "edit-1")?.body, "Updated full sentence")
+    }
+
+    func testSyncPropagatesDeletionsViaTombstonesAndPreventsResurrection() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-tombstone-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeA = try JournalStore(path: ":memory:", deviceID: "mac-a", deviceName: "Mac A")
+        let storeB = try JournalStore(path: ":memory:", deviceID: "mac-b", deviceName: "Mac B")
+        let key = SyncCrypto.generateKey()
+        let config = SyncConfig(folderURL: root, includeTextAndOCR: true, includeReports: false, key: key)
+
+        let t0 = Date(timeIntervalSince1970: 1_765_010_000)
+        let session = JournalEvent(id: "s-del", kind: .activity, start: t0, end: t0.addingTimeInterval(30),
+                                   bundleID: "com.apple.Safari", appName: "Safari", window: "Private Page")
+        let edit = JournalEvent(id: "e-del", kind: .edit, start: t0.addingTimeInterval(5),
+                                bundleID: "com.apple.Safari", appName: "Safari", body: "secret note", sessionID: session.id)
+        try storeA.insertBatch([session, edit])
+
+        _ = try SyncEngine.sync(store: storeA, config: config)
+        _ = try SyncEngine.sync(store: storeB, config: config)
+        XCTAssertNotNil(try storeB.event(id: "s-del"))
+        XCTAssertNotNil(try storeB.event(id: "e-del"))
+
+        // Delete on Mac A -> propagates tombstone to Mac B
+        try storeA.remove(session)
+        let delExport = try SyncEngine.sync(store: storeA, config: config)
+        XCTAssertEqual(delExport.exportedDeletions, 2) // session + cascaded child
+
+        let delImport = try SyncEngine.sync(store: storeB, config: config)
+        XCTAssertGreaterThanOrEqual(delImport.importedDeletions, 1)
+        XCTAssertNil(try storeB.event(id: "s-del"))
+        XCTAssertNil(try storeB.event(id: "e-del"))
+
+        // Re-syncing Mac B must not echo deletions back or resurrect deleted rows
+        let followUp = try SyncEngine.sync(store: storeB, config: config)
+        XCTAssertEqual(followUp.exportedDeletions, 0)
+        XCTAssertNil(try storeB.event(id: "s-del"))
+    }
+
+    func testWrongKeySkipsChunksAndRecoversOnceKeyMatches() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-wrongkey-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeA = try JournalStore(path: ":memory:", deviceID: "mac-a", deviceName: "Mac A")
+        let storeB = try JournalStore(path: ":memory:", deviceID: "mac-b", deviceName: "Mac B")
+        let keyA = SyncCrypto.generateKey()
+        let keyWrong = SyncCrypto.generateKey()
+
+        let ev = JournalEvent(id: "ev-1", kind: .activity, start: Date(timeIntervalSince1970: 1_765_020_000),
+                              bundleID: "com.apple.Terminal", appName: "Terminal", window: "zsh")
+        try storeA.insert(ev)
+        _ = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: keyA))
+
+        // Mac B with wrong key skips the chunk without marking it imported
+        let bad = try SyncEngine.sync(store: storeB, config: SyncConfig(folderURL: root, key: keyWrong))
+        XCTAssertEqual(bad.importedEvents, 0)
+        XCTAssertEqual(bad.skippedMismatchedChunks, 1)
+        XCTAssertEqual(bad.peers.first(where: { $0.deviceID == "mac-a" })?.keyMatches, false)
+
+        // Switching Mac B to the matching key recovers the previously skipped chunk
+        let good = try SyncEngine.sync(store: storeB, config: SyncConfig(folderURL: root, key: keyA))
+        XCTAssertEqual(good.skippedMismatchedChunks, 0)
+        XCTAssertEqual(good.importedEvents, 1)
+        XCTAssertNotNil(try storeB.event(id: "ev-1"))
+    }
+
+    func testActivityOnlyScopeExcludesTextAndOCR() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-scope-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeA = try JournalStore(path: ":memory:", deviceID: "mac-a", deviceName: "Mac A")
+        let storeB = try JournalStore(path: ":memory:", deviceID: "mac-b", deviceName: "Mac B")
+        let key = SyncCrypto.generateKey()
+
+        let t0 = Date(timeIntervalSince1970: 1_765_030_000)
+        let act = JournalEvent(id: "a1", kind: .activity, start: t0, bundleID: "com.test", appName: "App")
+        let edit = JournalEvent(id: "e1", kind: .edit, start: t0.addingTimeInterval(2), bundleID: "com.test", appName: "App", body: "private", sessionID: "a1")
+        let ocr = JournalEvent(id: "o1", kind: .ocr, start: t0.addingTimeInterval(4), bundleID: "com.test", appName: "App", body: "screen", sessionID: "a1")
+        try storeA.insertBatch([act, edit, ocr])
+
+        let cfg = SyncConfig(folderURL: root, includeTextAndOCR: false, includeReports: false, key: key)
+        _ = try SyncEngine.sync(store: storeA, config: cfg)
+        let resB = try SyncEngine.sync(store: storeB, config: cfg)
+        XCTAssertEqual(resB.importedEvents, 1)
+        XCTAssertNotNil(try storeB.event(id: "a1"))
+        XCTAssertNil(try storeB.event(id: "e1"))
+        XCTAssertNil(try storeB.event(id: "o1"))
+    }
+}

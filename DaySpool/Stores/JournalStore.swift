@@ -5,6 +5,8 @@ final class JournalStore: @unchecked Sendable {
     private let db: OpaquePointer
     private let lock = NSRecursiveLock()
     let path: String
+    let localDeviceID: String
+    let localDeviceName: String
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     struct DatabaseError: LocalizedError {
@@ -17,18 +19,24 @@ final class JournalStore: @unchecked Sendable {
             .appendingPathComponent("DaySpool", isDirectory: true)
     }
 
-    static func local() throws -> JournalStore {
+    static func local(deviceID: String? = nil, deviceName: String? = nil) throws -> JournalStore {
         let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                  appropriateFor: nil, create: true)
             .appendingPathComponent("DaySpool", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
-        return try JournalStore(path: folder.appendingPathComponent("journal.sqlite").path)
+        return try JournalStore(
+            path: folder.appendingPathComponent("journal.sqlite").path,
+            deviceID: deviceID,
+            deviceName: deviceName
+        )
     }
 
-    init(path: String) throws {
+    init(path: String, deviceID: String? = nil, deviceName: String? = nil) throws {
         self.path = path
+        self.localDeviceID = deviceID ?? SyncDeviceIdentity.currentDeviceID()
+        self.localDeviceName = deviceName ?? SyncDeviceIdentity.currentDeviceName()
         var handle: OpaquePointer?
         let result = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
         guard result == SQLITE_OK, let handle else {
@@ -53,7 +61,11 @@ final class JournalStore: @unchecked Sendable {
                 CREATE TABLE IF NOT EXISTS events (
                     id TEXT PRIMARY KEY, kind TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL,
                     bundle TEXT NOT NULL, app TEXT NOT NULL, window TEXT NOT NULL, body TEXT NOT NULL,
-                    session TEXT REFERENCES events(id) ON DELETE CASCADE
+                    session TEXT REFERENCES events(id) ON DELETE CASCADE,
+                    meta TEXT,
+                    device_id TEXT,
+                    device_name TEXT,
+                    updated_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS events_start ON events(start);
                 CREATE INDEX IF NOT EXISTS events_session ON events(session);
@@ -65,7 +77,38 @@ final class JournalStore: @unchecked Sendable {
                 );
                 CREATE INDEX IF NOT EXISTS reports_range ON reports(kind, start, end);
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS tombstones (
+                    event_id TEXT PRIMARY KEY,
+                    deleted_at REAL NOT NULL,
+                    device_id TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS tombstones_deleted_at ON tombstones(deleted_at);
+                CREATE TABLE IF NOT EXISTS sync_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sync_imported_chunks (
+                    device_id TEXT NOT NULL,
+                    chunk_name TEXT NOT NULL,
+                    imported_at REAL NOT NULL,
+                    PRIMARY KEY(device_id, chunk_name)
+                );
                 """)
+            let columns = Set(try query("PRAGMA table_info(events)", row: { Self.text($0, 1) }))
+            if !columns.contains("meta") {
+                try script("ALTER TABLE events ADD COLUMN meta TEXT;")
+            }
+            if !columns.contains("device_id") {
+                try script("ALTER TABLE events ADD COLUMN device_id TEXT;")
+            }
+            if !columns.contains("device_name") {
+                try script("ALTER TABLE events ADD COLUMN device_name TEXT;")
+            }
+            if !columns.contains("updated_at") {
+                try script("ALTER TABLE events ADD COLUMN updated_at REAL;")
+                try script("UPDATE events SET updated_at = MAX(start, end) WHERE updated_at IS NULL;")
+            }
+            try script("CREATE INDEX IF NOT EXISTS events_updated_at ON events(updated_at);")
         } catch {
             sqlite3_close(handle)
             throw error
@@ -75,9 +118,15 @@ final class JournalStore: @unchecked Sendable {
     deinit { sqlite3_close(db) }
 
     func insert(_ event: JournalEvent) throws {
-        try execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        let now = Date()
+        let updatedAt = max(now, max(event.start, event.end))
+        try execute("""
+            INSERT INTO events(id, kind, start, end, bundle, app, window, body, session, meta, device_id, device_name, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
             event.id, event.kind.rawValue, event.start, event.end, event.bundleID, event.appName,
-            event.window, event.body, event.sessionID
+            event.window, event.body, event.sessionID, event.meta,
+            event.deviceID ?? localDeviceID, event.deviceName ?? localDeviceName, updatedAt
         ])
     }
 
@@ -89,11 +138,15 @@ final class JournalStore: @unchecked Sendable {
     }
 
     func extend(_ id: String, to end: Date) throws {
-        try execute("UPDATE events SET end = MAX(end, ?) WHERE id = ? AND kind = 'activity'", [end, id])
+        let now = max(Date(), end)
+        try execute("UPDATE events SET end = MAX(end, ?), updated_at = MAX(COALESCE(updated_at, 0), ?) WHERE id = ? AND kind = 'activity'",
+                    [end, now, id])
     }
 
     func updateEventBody(_ id: String, body: String, end: Date) throws {
-        try execute("UPDATE events SET body = ?, end = MAX(end, ?) WHERE id = ?", [body, end, id])
+        let now = max(Date(), end)
+        try execute("UPDATE events SET body = ?, end = MAX(end, ?), updated_at = MAX(COALESCE(updated_at, 0), ?) WHERE id = ?",
+                    [body, end, now, id])
     }
 
     func recent(search: String = "", kind: EventKind? = nil, limit: Int = 350) throws -> [JournalEvent] {
@@ -339,7 +392,7 @@ final class JournalStore: @unchecked Sendable {
                 ) AS position
                 FROM events WHERE start < ? AND (start >= ? OR end > ?) AND (kind != 'file' OR start >= ?)
             )
-            SELECT id, kind, start, end, bundle, app, window, body, session
+            SELECT id, kind, start, end, bundle, app, window, body, session, meta, device_id, device_name
             FROM candidates WHERE position <= 4 ORDER BY position, start
             """, [period.start, period.start, period.end, period.start, period.start, filesSince], row: Self.event)
     }
@@ -414,10 +467,18 @@ final class JournalStore: @unchecked Sendable {
 
     func remove(_ event: JournalEvent) throws {
         try transaction {
+            let deletedAt = Date()
+            let affectedIDs = try query("SELECT id FROM events WHERE id = ? OR session = ?", [event.id, event.id]) { row in
+                Self.text(row, 0)
+            }
             let last = try query("SELECT MAX(end) FROM events WHERE id = ? OR session = ?",
                                  [event.id, event.id]) { row -> Date? in
                 sqlite3_column_type(row, 0) == SQLITE_NULL ? nil : Self.date(row, 0)
             }.first ?? event.end
+            for victimID in affectedIDs {
+                try execute("INSERT OR REPLACE INTO tombstones(event_id, deleted_at, device_id) VALUES (?, ?, ?)",
+                            [victimID, deletedAt, localDeviceID])
+            }
             try execute("DELETE FROM events WHERE id = ?", [event.id])
             try execute("""
                 UPDATE reports SET state = 'pending', content = NULL, next_attempt = 0
@@ -433,7 +494,158 @@ final class JournalStore: @unchecked Sendable {
     }
 
     func removeAll() throws {
-        try transaction { try script("DELETE FROM events; DELETE FROM reports; DELETE FROM metadata;") }
+        try transaction {
+            try script("DELETE FROM events; DELETE FROM reports; DELETE FROM metadata; DELETE FROM tombstones; DELETE FROM sync_state; DELETE FROM sync_imported_chunks;")
+        }
+    }
+
+    // MARK: - Sync Support
+
+    func syncState(forKey key: String) throws -> String? {
+        try query("SELECT value FROM sync_state WHERE key = ?", [key], row: { Self.text($0, 0) }).first
+    }
+
+    func setSyncState(_ value: String, forKey key: String) throws {
+        try execute("INSERT OR REPLACE INTO sync_state(key, value) VALUES (?, ?)", [key, value])
+    }
+
+    func importedChunkNames(forDeviceID deviceID: String) throws -> Set<String> {
+        let rows = try query("SELECT chunk_name FROM sync_imported_chunks WHERE device_id = ?", [deviceID]) {
+            Self.text($0, 0)
+        }
+        return Set(rows)
+    }
+
+    func localEventsForSync(updatedAfter: Date, kinds: Set<EventKind>, limit: Int = 500) throws -> [(event: JournalEvent, updatedAt: Date)] {
+        guard !kinds.isEmpty else { return [] }
+        let sortedKinds = kinds.map(\.rawValue).sorted()
+        let placeholders = Array(repeating: "?", count: sortedKinds.count).joined(separator: ", ")
+        var params: [Any?] = [localDeviceID, updatedAfter]
+        params.append(contentsOf: sortedKinds)
+        params.append(limit)
+        let rows = try query("""
+            SELECT id, kind, start, end, bundle, app, window, body, session, meta, device_id, device_name,
+                   COALESCE(updated_at, MAX(start, end)) AS ts
+            FROM events
+            WHERE (device_id IS NULL OR device_id = ?)
+              AND COALESCE(updated_at, MAX(start, end)) > ?
+              AND kind IN (\(placeholders))
+            ORDER BY ts ASC, id ASC
+            LIMIT ?
+            """, params) { row -> (JournalEvent, Date)? in
+            guard let ev = Self.event(row) else { return nil }
+            let ts = Self.date(row, 12)
+            return (ev, ts)
+        }
+        return rows
+    }
+
+    func localTombstonesForSync(deletedAfter: Date, limit: Int = 500) throws -> [(eventID: String, deletedAt: Date)] {
+        try query("""
+            SELECT event_id, deleted_at FROM tombstones
+            WHERE device_id = ? AND deleted_at > ?
+            ORDER BY deleted_at ASC
+            LIMIT ?
+            """, [localDeviceID, deletedAfter, limit]) { row -> (String, Date)? in
+            guard let id = Self.text(row, 0) else { return nil }
+            return (id, Self.date(row, 1))
+        }
+    }
+
+    func readyReportsForSync() throws -> [StoredReport] {
+        try query("SELECT * FROM reports WHERE state = 'ready' AND content IS NOT NULL ORDER BY start ASC",
+                  row: Self.report)
+    }
+
+    func applyRemoteChunk(
+        deviceID: String,
+        chunkName: String,
+        events: [JournalEvent],
+        deletedEventIDs: [String],
+        reports: [StoredReport],
+        importedAt: Date = Date()
+    ) throws -> (eventsApplied: Int, deletionsApplied: Int, reportsApplied: Int) {
+        var eventsApplied = 0
+        var deletionsApplied = 0
+        var reportsApplied = 0
+
+        try transaction {
+            let already = try query(
+                "SELECT 1 FROM sync_imported_chunks WHERE device_id = ? AND chunk_name = ? LIMIT 1",
+                [deviceID, chunkName],
+                row: { _ in true }
+            ).first ?? false
+            if already { return }
+
+            let tombstoneSet = Set(try query("SELECT event_id FROM tombstones", row: { Self.text($0, 0) }))
+            let orderedEvents = events.sorted { lhs, rhs in
+                if lhs.kind == .activity && rhs.kind != .activity { return true }
+                if lhs.kind != .activity && rhs.kind == .activity { return false }
+                return lhs.start < rhs.start
+            }
+
+            for ev in orderedEvents {
+                if tombstoneSet.contains(ev.id) { continue }
+                var resolvedSession: String? = ev.sessionID
+                if let sid = ev.sessionID {
+                    let parentExists = try query("SELECT 1 FROM events WHERE id = ? LIMIT 1", [sid], row: { _ in true }).first ?? false
+                    if !parentExists { resolvedSession = nil }
+                }
+                let updatedAt = max(ev.start, ev.end)
+                try execute("""
+                    INSERT INTO events(id, kind, start, end, bundle, app, window, body, session, meta, device_id, device_name, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        end = MAX(events.end, excluded.end),
+                        window = CASE WHEN excluded.window != '' THEN excluded.window ELSE events.window END,
+                        body = CASE WHEN excluded.body != '' THEN excluded.body ELSE events.body END,
+                        meta = COALESCE(excluded.meta, events.meta),
+                        device_id = COALESCE(excluded.device_id, events.device_id),
+                        device_name = COALESCE(excluded.device_name, events.device_name)
+                    """, [
+                    ev.id, ev.kind.rawValue, ev.start, ev.end, ev.bundleID, ev.appName,
+                    ev.window, ev.body, resolvedSession, ev.meta,
+                    ev.deviceID ?? deviceID, ev.deviceName ?? "", updatedAt
+                ])
+                eventsApplied += 1
+            }
+
+            for deletedID in deletedEventIDs {
+                try execute("INSERT OR REPLACE INTO tombstones(event_id, deleted_at, device_id) VALUES (?, ?, ?)",
+                            [deletedID, importedAt, deviceID])
+                if let existing = try query("SELECT * FROM events WHERE id = ?", [deletedID], row: Self.event).first {
+                    let last = try query("SELECT MAX(end) FROM events WHERE id = ? OR session = ?",
+                                         [existing.id, existing.id]) { row -> Date? in
+                        sqlite3_column_type(row, 0) == SQLITE_NULL ? nil : Self.date(row, 0)
+                    }.first ?? existing.end
+                    try execute("DELETE FROM events WHERE id = ?", [existing.id])
+                    try execute("""
+                        UPDATE reports SET state = 'pending', content = NULL, next_attempt = 0
+                        WHERE start <= ? AND end > ?
+                        """, [last, existing.start])
+                    deletionsApplied += 1
+                }
+            }
+
+            for report in reports {
+                guard report.state == .ready, let content = report.content else { continue }
+                let existingState = try query("SELECT state FROM reports WHERE id = ?", [report.period.id], row: { Self.text($0, 0) }).first
+                if existingState == "ready" { continue }
+                let json = String(decoding: try JSONEncoder().encode(content), as: UTF8.self)
+                try execute("""
+                    INSERT INTO reports(id, kind, start, end, state, next_attempt, content)
+                    VALUES (?, ?, ?, ?, 'ready', 0, ?)
+                    ON CONFLICT(id) DO UPDATE SET state = 'ready', content = excluded.content, next_attempt = 0
+                    WHERE reports.state != 'ready'
+                    """, [report.period.id, report.period.kind.rawValue, report.period.start, report.period.end, json])
+                reportsApplied += 1
+            }
+
+            try execute("INSERT OR IGNORE INTO sync_imported_chunks(device_id, chunk_name, imported_at) VALUES (?, ?, ?)",
+                        [deviceID, chunkName, importedAt])
+        }
+
+        return (eventsApplied, deletionsApplied, reportsApplied)
     }
 
     private func transaction(_ operation: () throws -> Void) throws {
@@ -501,9 +713,15 @@ final class JournalStore: @unchecked Sendable {
 
     private static func event(_ row: OpaquePointer) -> JournalEvent? {
         guard let id = text(row, 0), let kind = text(row, 1).flatMap(EventKind.init) else { return nil }
+        let colCount = sqlite3_column_count(row)
+        let meta = colCount > 9 ? text(row, 9) : nil
+        let deviceID = colCount > 10 ? text(row, 10) : nil
+        let deviceName = colCount > 11 ? text(row, 11) : nil
         return JournalEvent(id: id, kind: kind, start: date(row, 2), end: date(row, 3),
                             bundleID: text(row, 4) ?? "", appName: text(row, 5) ?? "",
-                            window: text(row, 6) ?? "", body: text(row, 7) ?? "", sessionID: text(row, 8))
+                            window: text(row, 6) ?? "", body: text(row, 7) ?? "",
+                            sessionID: text(row, 8), meta: meta,
+                            deviceID: deviceID, deviceName: deviceName)
     }
 
     private static func report(_ row: OpaquePointer) -> StoredReport? {
