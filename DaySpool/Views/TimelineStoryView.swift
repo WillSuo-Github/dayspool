@@ -6,7 +6,20 @@ struct TimelineStoryFeedView: View {
     @Binding var selectedBlockID: String?
     var onDeleteBlock: (ActivityBlock) -> Void
 
+    private var showDeviceBadges: Bool {
+        let localID = model.localDeviceID
+        var distinctIDs = Set<String>()
+        for item in model.timelineBlocks {
+            if case .activity(let block) = item, let devID = block.primaryDeviceID {
+                distinctIDs.insert(devID)
+                if devID != localID || distinctIDs.count > 1 { return true }
+            }
+        }
+        return false
+    }
+
     var body: some View {
+        let showDevices = showDeviceBadges
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(Array(model.timelineBlocks.enumerated()), id: \.element.id) { index, item in
@@ -16,6 +29,8 @@ struct TimelineStoryFeedView: View {
                     case .activity(let block):
                         ActivityBlockRow(
                             block: block,
+                            showDeviceBadge: showDevices,
+                            isRemoteDevice: block.primaryDeviceID != nil && block.primaryDeviceID != model.localDeviceID,
                             isSelected: selectedBlockID == block.id,
                             isFirst: isFirst,
                             isLast: isLast,
@@ -43,6 +58,8 @@ struct TimelineStoryFeedView: View {
 
 private struct ActivityBlockRow: View {
     let block: ActivityBlock
+    let showDeviceBadge: Bool
+    let isRemoteDevice: Bool
     let isSelected: Bool
     let isFirst: Bool
     let isLast: Bool
@@ -103,6 +120,22 @@ private struct ActivityBlockRow: View {
                             Text(block.appName)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
+                            if showDeviceBadge, let deviceName = block.primaryDeviceName {
+                                HStack(spacing: 3) {
+                                    Image(systemName: isRemoteDevice ? "desktopcomputer" : "laptopcomputer")
+                                        .font(.system(size: 9, weight: .medium))
+                                    Text(deviceName)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(isRemoteDevice ? Color.blue : .secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    isRemoteDevice ? Color.blue.opacity(0.11) : Color.primary.opacity(0.06),
+                                    in: Capsule()
+                                )
+                            }
                             Spacer(minLength: 4)
                             Text(DurationFormatter.compact(block.spanDuration))
                                 .font(.caption.weight(.semibold).monospacedDigit())

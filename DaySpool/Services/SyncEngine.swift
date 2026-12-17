@@ -191,14 +191,27 @@ struct SyncConfig: Sendable {
     let includeReports: Bool
     let key: SymmetricKey
     let maxChunksPerPass: Int
+    /// Minimum seconds between routine incremental exports (0 = export immediately).
+    /// Deletions, new/regenerated reports, or large bursts (>= 40 events) bypass this throttle.
+    let exportMinInterval: TimeInterval
+    /// Compact small old local chunks once their count reaches this threshold (0 = disabled).
+    let compactThreshold: Int
+    /// Only compact local chunks older than this age so peers have time to finish downloading.
+    let compactMinAge: TimeInterval
 
     init(folderURL: URL, includeTextAndOCR: Bool = true, includeReports: Bool = true,
-         key: SymmetricKey, maxChunksPerPass: Int = 20) {
+         key: SymmetricKey, maxChunksPerPass: Int = 20,
+         exportMinInterval: TimeInterval = 0,
+         compactThreshold: Int = 80,
+         compactMinAge: TimeInterval = 300) {
         self.folderURL = folderURL
         self.includeTextAndOCR = includeTextAndOCR
         self.includeReports = includeReports
         self.key = key
         self.maxChunksPerPass = maxChunksPerPass
+        self.exportMinInterval = exportMinInterval
+        self.compactThreshold = compactThreshold
+        self.compactMinAge = compactMinAge
     }
 }
 
@@ -221,6 +234,8 @@ struct SyncResult: Equatable, Sendable {
     let importedDeletions: Int
     let importedReports: Int
     let skippedMismatchedChunks: Int
+    let downloadingICloudChunks: Int
+    let compactedChunks: Int
     let peers: [SyncPeerInfo]
     let syncedAt: Date
 
@@ -260,6 +275,9 @@ enum SyncEngine {
         let end: Date
         let isManual: Bool
         let content: ReportContent
+        let updatedAt: Date?
+        let updatedAtEpoch: Double?
+        let originDeviceID: String?
     }
 
     private struct SyncChunkPayload: Codable {
@@ -275,6 +293,9 @@ enum SyncEngine {
 
     private static let chunkSuffix = ".dschunk.enc"
     private static let eventsPerChunk = 400
+    private static let urgentEventFlushThreshold = 40
+    private static let compactableChunkMaxBytes = 128 * 1024
+    private static let maxChunksPerCompaction = 400
 
     static func sync(store: JournalStore, config: SyncConfig) throws -> SyncResult {
         let fm = FileManager.default
@@ -319,6 +340,9 @@ enum SyncEngine {
             now: now
         )
 
+        // 3. Compact old tiny local chunks so iCloud/synced folders never accumulate thousands of micro-files
+        let compacted = (try? compactOwnChunksIfNeeded(store: store, config: config, chunksDir: ownChunksDir, now: now)) ?? 0
+
         return SyncResult(
             exportedEvents: exported.events,
             exportedDeletions: exported.deletions,
@@ -327,6 +351,8 @@ enum SyncEngine {
             importedDeletions: imported.deletions,
             importedReports: imported.reports,
             skippedMismatchedChunks: imported.mismatchedChunks,
+            downloadingICloudChunks: imported.downloadingICloudChunks,
+            compactedChunks: compacted,
             peers: imported.peers,
             syncedAt: now
         )
@@ -347,6 +373,7 @@ enum SyncEngine {
 
         return entries.compactMap { dir -> SyncPeerInfo? in
             let manifestURL = dir.appendingPathComponent("device.json")
+            triggerICloudDownloadIfNeeded(for: manifestURL, in: dir)
             guard let data = try? Data(contentsOf: manifestURL),
                   let manifest = try? decoder.decode(DeviceManifest.self, from: data) else {
                 return nil
@@ -382,7 +409,24 @@ enum SyncEngine {
         var seq = Int(try store.syncState(forKey: "local_seq") ?? "0") ?? 0
         var lastEventTS = Double(try store.syncState(forKey: "last_export_event_ts") ?? "0") ?? 0
         var lastTombstoneTS = Double(try store.syncState(forKey: "last_export_tombstone_ts") ?? "0") ?? 0
-        var exportedReports = decodeReportCursor(try store.syncState(forKey: "exported_report_ids"))
+        let lastExportWallTS = Double(try store.syncState(forKey: "last_export_wall_ts") ?? "0") ?? 0
+
+        // Load report hash cursor (migrating cleanly from legacy period-ID-only cursor so already-synced
+        // legacy reports aren't redundantly re-exported, while regenerated reports ARE re-exported).
+        var exportedReportHashes: [String: String]
+        if let rawHashes = try store.syncState(forKey: "exported_report_hashes") {
+            exportedReportHashes = decodeReportHashCursor(rawHashes)
+        } else {
+            exportedReportHashes = [:]
+            let legacyIDs = decodeReportCursor(try store.syncState(forKey: "exported_report_ids"))
+            if !legacyIDs.isEmpty {
+                let existingLocal = try store.localReadyReportsForSync()
+                for item in existingLocal where legacyIDs.contains(item.report.period.id) {
+                    exportedReportHashes[item.report.period.id] = contentHash(item.contentJSON)
+                }
+                try store.setSyncState(encodeReportHashCursor(exportedReportHashes), forKey: "exported_report_hashes")
+            }
+        }
 
         var totalEvents = 0
         var totalDeletions = 0
@@ -391,7 +435,7 @@ enum SyncEngine {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
 
-        for _ in 0..<config.maxChunksPerPass {
+        for pass in 0..<config.maxChunksPerPass {
             let eventRows = try store.localEventsForSync(
                 updatedAfter: Date(timeIntervalSince1970: lastEventTS),
                 kinds: allowedKinds,
@@ -401,16 +445,29 @@ enum SyncEngine {
                 deletedAfter: Date(timeIntervalSince1970: lastTombstoneTS),
                 limit: 500
             )
-            let pendingReports: [StoredReport]
+            let pendingReports: [(item: JournalStore.SyncableReport, hash: String)]
             if config.includeReports {
-                let allReady = try store.readyReportsForSync()
-                pendingReports = allReady.filter { !exportedReports.contains($0.period.id) }
+                let localReady = try store.localReadyReportsForSync()
+                pendingReports = localReady.compactMap { item in
+                    let hash = contentHash(item.contentJSON)
+                    return exportedReportHashes[item.report.period.id] == hash ? nil : (item, hash)
+                }
             } else {
                 pendingReports = []
             }
 
             if eventRows.isEmpty && tombstones.isEmpty && pendingReports.isEmpty {
                 break
+            }
+
+            // Throttle routine tiny incremental exports (e.g. live session ticking every minute)
+            // while flushing immediately for deletions, reports, large bursts, or forced syncs.
+            if pass == 0 && config.exportMinInterval > 0 {
+                let elapsed = now.timeIntervalSince1970 - lastExportWallTS
+                let hasUrgent = !tombstones.isEmpty || !pendingReports.isEmpty || eventRows.count >= urgentEventFlushThreshold
+                if !hasUrgent && elapsed < config.exportMinInterval {
+                    break
+                }
             }
 
             // Ensure child edit/OCR events bring along their parent activity if not already in the batch
@@ -434,7 +491,8 @@ enum SyncEngine {
                 }
                 .map { sanitizeEvent($0, store: store) }
 
-            let reportRecords: [SyncReportRecord] = pendingReports.compactMap { report in
+            let reportRecords: [SyncReportRecord] = pendingReports.compactMap { entry in
+                let report = entry.item.report
                 guard let content = report.content else { return nil }
                 return SyncReportRecord(
                     id: report.period.id,
@@ -442,7 +500,10 @@ enum SyncEngine {
                     start: report.period.start,
                     end: report.period.end,
                     isManual: report.period.isManual,
-                    content: content
+                    content: content,
+                    updatedAt: entry.item.updatedAt,
+                    updatedAtEpoch: entry.item.updatedAt.timeIntervalSince1970,
+                    originDeviceID: entry.item.originDeviceID
                 )
             }
 
@@ -473,6 +534,7 @@ enum SyncEngine {
             // Commit cursors only after durable atomic file write
             seq = nextSeq
             try store.setSyncState(String(seq), forKey: "local_seq")
+            try store.setSyncState(String(now.timeIntervalSince1970), forKey: "last_export_wall_ts")
             if let maxEventTS = eventRows.map(\.updatedAt.timeIntervalSince1970).max() {
                 lastEventTS = max(lastEventTS, maxEventTS)
                 try store.setSyncState(String(lastEventTS), forKey: "last_export_event_ts")
@@ -481,9 +543,11 @@ enum SyncEngine {
                 lastTombstoneTS = max(lastTombstoneTS, maxTombTS)
                 try store.setSyncState(String(lastTombstoneTS), forKey: "last_export_tombstone_ts")
             }
-            if !reportRecords.isEmpty {
-                for r in reportRecords { exportedReports.insert(r.id) }
-                try store.setSyncState(encodeReportCursor(exportedReports), forKey: "exported_report_ids")
+            if !pendingReports.isEmpty {
+                for entry in pendingReports {
+                    exportedReportHashes[entry.item.report.period.id] = entry.hash
+                }
+                try store.setSyncState(encodeReportHashCursor(exportedReportHashes), forKey: "exported_report_hashes")
             }
 
             totalEvents += eventRows.count
@@ -499,6 +563,141 @@ enum SyncEngine {
         return (totalEvents, totalDeletions, totalReports)
     }
 
+    // MARK: - Compaction
+
+    /// Merges old small local chunks into a single compacted encrypted chunk to prevent
+    /// iCloud Drive / synced folders from accumulating thousands of tiny delta files.
+    private static func compactOwnChunksIfNeeded(
+        store: JournalStore,
+        config: SyncConfig,
+        chunksDir: URL,
+        now: Date
+    ) throws -> Int {
+        guard config.compactThreshold >= 2 else { return 0 }
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: chunksDir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        let cutoff = now.addingTimeInterval(-config.compactMinAge)
+        let candidates = urls
+            .filter { url in
+                guard url.lastPathComponent.hasSuffix(chunkSuffix) else { return false }
+                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = values?.fileSize ?? Int.max
+                let mtime = values?.contentModificationDate ?? now
+                return size < compactableChunkMaxBytes && mtime <= cutoff
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        guard candidates.count >= config.compactThreshold else { return 0 }
+        let batch = Array(candidates.prefix(maxChunksPerCompaction))
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        var mergedEvents: [String: SyncEventRecord] = [:]
+        var mergedDeletions: Set<String> = []
+        var mergedReports: [String: (record: SyncReportRecord, updatedAt: Date)] = [:]
+        var decodedURLs: [URL] = []
+
+        for url in batch {
+            let chunkName = url.lastPathComponent
+            guard let encrypted = try? Data(contentsOf: url), !encrypted.isEmpty else { continue }
+            let aad = chunkAAD(deviceID: store.localDeviceID, chunkName: chunkName)
+            guard let compressed = try? SyncCrypto.decrypt(encrypted, key: config.key, aad: aad),
+                  let rawJSON = try? SyncCrypto.decompress(compressed),
+                  let payload = try? decoder.decode(SyncChunkPayload.self, from: rawJSON),
+                  payload.deviceID == store.localDeviceID else {
+                continue
+            }
+
+            decodedURLs.append(url)
+            for ev in payload.events {
+                if let existing = mergedEvents[ev.id] {
+                    mergedEvents[ev.id] = SyncEventRecord(
+                        id: ev.id,
+                        kind: ev.kind,
+                        start: min(existing.start, ev.start),
+                        end: max(existing.end, ev.end),
+                        bundleID: ev.bundleID.isEmpty ? existing.bundleID : ev.bundleID,
+                        appName: ev.appName.isEmpty ? existing.appName : ev.appName,
+                        window: ev.window.isEmpty ? existing.window : ev.window,
+                        body: ev.body.isEmpty ? existing.body : ev.body,
+                        sessionID: ev.sessionID ?? existing.sessionID,
+                        meta: ev.meta ?? existing.meta,
+                        deviceID: ev.deviceID.isEmpty ? existing.deviceID : ev.deviceID,
+                        deviceName: ev.deviceName.isEmpty ? existing.deviceName : ev.deviceName
+                    )
+                } else {
+                    mergedEvents[ev.id] = ev
+                }
+            }
+            for delID in payload.deletedEventIDs {
+                mergedDeletions.insert(delID)
+            }
+            for rep in payload.reports {
+                let repTS = rep.updatedAtEpoch.map(Date.init(timeIntervalSince1970:)) ?? rep.updatedAt ?? payload.createdAt
+                if let existing = mergedReports[rep.id], existing.updatedAt >= repTS {
+                    continue
+                }
+                mergedReports[rep.id] = (rep, repTS)
+            }
+        }
+
+        guard decodedURLs.count >= config.compactThreshold else { return 0 }
+
+        // Keep activities before child edits/OCRs so foreign-key session references resolve cleanly
+        let orderedEvents = mergedEvents.values
+            .filter { !mergedDeletions.contains($0.id) }
+            .sorted { lhs, rhs in
+                if lhs.kind == .activity && rhs.kind != .activity { return true }
+                if lhs.kind != .activity && rhs.kind == .activity { return false }
+                return lhs.start < rhs.start
+            }
+        let orderedReports = mergedReports.values
+            .map(\.record)
+            .sorted { $0.start < $1.start }
+
+        let seq = (Int(try store.syncState(forKey: "local_seq") ?? "0") ?? 0) + 1
+        let chunkID = String(UUID().uuidString.prefix(8)).lowercased()
+        let chunkName = String(format: "%06d-compact-%@%@", seq, chunkID, chunkSuffix)
+
+        let payload = SyncChunkPayload(
+            version: 1,
+            deviceID: store.localDeviceID,
+            deviceName: store.localDeviceName,
+            seq: seq,
+            createdAt: now,
+            events: orderedEvents,
+            deletedEventIDs: mergedDeletions.sorted(),
+            reports: orderedReports
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let rawJSON = try encoder.encode(payload)
+        let compressed = try SyncCrypto.compress(rawJSON)
+        let aad = chunkAAD(deviceID: store.localDeviceID, chunkName: chunkName)
+        let encrypted = try SyncCrypto.encrypt(compressed, key: config.key, aad: aad)
+
+        let outURL = chunksDir.appendingPathComponent(chunkName)
+        try encrypted.write(to: outURL, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outURL.path)
+        try store.setSyncState(String(seq), forKey: "local_seq")
+
+        // Delete superseded small chunks only after the compacted chunk is durably written
+        var removed = 0
+        for oldURL in decodedURLs {
+            if (try? fm.removeItem(at: oldURL)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
     // MARK: - Import
 
     private static func importRemoteChunks(
@@ -507,7 +706,7 @@ enum SyncEngine {
         devicesRoot: URL,
         localKeyFingerprint: String,
         now: Date
-    ) throws -> (events: Int, deletions: Int, reports: Int, mismatchedChunks: Int, peers: [SyncPeerInfo]) {
+    ) throws -> (events: Int, deletions: Int, reports: Int, mismatchedChunks: Int, downloadingICloudChunks: Int, peers: [SyncPeerInfo]) {
         let fm = FileManager.default
         let deviceDirs = (try? fm.contentsOfDirectory(
             at: devicesRoot,
@@ -523,6 +722,7 @@ enum SyncEngine {
         var totalDeletions = 0
         var totalReports = 0
         var mismatchedChunks = 0
+        var downloadingICloudChunks = 0
 
         for deviceDir in deviceDirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             var isDir: ObjCBool = false
@@ -530,6 +730,7 @@ enum SyncEngine {
             let remoteDeviceID = deviceDir.lastPathComponent
 
             let manifestURL = deviceDir.appendingPathComponent("device.json")
+            triggerICloudDownloadIfNeeded(for: manifestURL, in: deviceDir)
             if let manifestData = try? Data(contentsOf: manifestURL),
                let manifest = try? decoder.decode(DeviceManifest.self, from: manifestData) {
                 peers.append(SyncPeerInfo(
@@ -545,16 +746,35 @@ enum SyncEngine {
             if remoteDeviceID == store.localDeviceID { continue }
 
             let chunksDir = deviceDir.appendingPathComponent("chunks", isDirectory: true)
-            guard let chunkURLs = try? fm.contentsOfDirectory(
+            // Do not skip hidden files so evicted iCloud `.chunk.dschunk.enc.icloud` placeholders are detected.
+            guard let chunkEntries = try? fm.contentsOfDirectory(
                 at: chunksDir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
+                includingPropertiesForKeys: [.ubiquitousItemDownloadingStatusKey],
+                options: []
             ) else { continue }
 
             let imported = try store.importedChunkNames(forDeviceID: remoteDeviceID)
-            let pending = chunkURLs
-                .filter { $0.lastPathComponent.hasSuffix(chunkSuffix) && !imported.contains($0.lastPathComponent) }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            var pending: [URL] = []
+
+            for entry in chunkEntries {
+                let name = entry.lastPathComponent
+                if let logicalName = iCloudPlaceholderLogicalName(name) {
+                    if logicalName.hasSuffix(chunkSuffix) && !imported.contains(logicalName) {
+                        try? fm.startDownloadingUbiquitousItem(at: entry)
+                        downloadingICloudChunks += 1
+                    }
+                    continue
+                }
+                guard !name.hasPrefix("."), name.hasSuffix(chunkSuffix), !imported.contains(name) else { continue }
+                if let status = try? entry.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus,
+                   status == .notDownloaded {
+                    try? fm.startDownloadingUbiquitousItem(at: entry)
+                    downloadingICloudChunks += 1
+                    continue
+                }
+                pending.append(entry)
+            }
+            pending.sort { $0.lastPathComponent < $1.lastPathComponent }
 
             for chunkURL in pending {
                 let chunkName = chunkURL.lastPathComponent
@@ -596,12 +816,16 @@ enum SyncEngine {
                         deviceName: record.deviceName
                     )
                 }
-                let reports = payload.reports.map { record in
-                    StoredReport(
-                        period: ReportPeriod(kind: record.kind, start: record.start, end: record.end, isManual: record.isManual),
-                        state: .ready,
-                        content: record.content,
-                        nextAttempt: .distantPast
+                let reports: [JournalStore.RemoteSyncReport] = payload.reports.map { record in
+                    JournalStore.RemoteSyncReport(
+                        report: StoredReport(
+                            period: ReportPeriod(kind: record.kind, start: record.start, end: record.end, isManual: record.isManual),
+                            state: .ready,
+                            content: record.content,
+                            nextAttempt: .distantPast
+                        ),
+                        updatedAt: record.updatedAtEpoch.map(Date.init(timeIntervalSince1970:)) ?? record.updatedAt ?? payload.createdAt,
+                        originDeviceID: record.originDeviceID ?? remoteDeviceID
                     )
                 }
 
@@ -624,10 +848,36 @@ enum SyncEngine {
             return lhs.updatedAt > rhs.updatedAt
         }
 
-        return (totalEvents, totalDeletions, totalReports, mismatchedChunks, peers)
+        return (totalEvents, totalDeletions, totalReports, mismatchedChunks, downloadingICloudChunks, peers)
     }
 
     // MARK: - Helpers
+
+    /// Returns the original filename if `name` is an evicted iCloud placeholder (`.foo.icloud` -> `foo`).
+    static func iCloudPlaceholderLogicalName(_ name: String) -> String? {
+        guard name.hasPrefix("."), name.hasSuffix(".icloud"), name.count > 8 else { return nil }
+        return String(name.dropFirst().dropLast(".icloud".count))
+    }
+
+    private static func triggerICloudDownloadIfNeeded(for fileURL: URL, in parentDir: URL) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: fileURL.path) {
+            if let status = try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus,
+               status == .notDownloaded {
+                try? fm.startDownloadingUbiquitousItem(at: fileURL)
+            }
+            return
+        }
+        let placeholder = parentDir.appendingPathComponent(".\(fileURL.lastPathComponent).icloud")
+        if fm.fileExists(atPath: placeholder.path) {
+            try? fm.startDownloadingUbiquitousItem(at: placeholder)
+        }
+    }
+
+    private static func contentHash(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
 
     private static func chunkAAD(deviceID: String, chunkName: String) -> Data {
         Data("dayspool.sync.v1|\(deviceID)|\(chunkName)".utf8)
@@ -673,8 +923,18 @@ enum SyncEngine {
         return Set(ids)
     }
 
-    private static func encodeReportCursor(_ ids: Set<String>) -> String {
-        guard let data = try? JSONEncoder().encode(ids.sorted()) else { return "[]" }
+    private static func decodeReportHashCursor(_ raw: String?) -> [String: String] {
+        guard let raw, let data = raw.data(using: .utf8),
+              let map = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return map
+    }
+
+    private static func encodeReportHashCursor(_ map: [String: String]) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(map) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }
 }

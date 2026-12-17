@@ -73,7 +73,9 @@ final class JournalStore: @unchecked Sendable {
                 CREATE INDEX IF NOT EXISTS events_bundle_start ON events(bundle, start DESC);
                 CREATE TABLE IF NOT EXISTS reports (
                     id TEXT PRIMARY KEY, kind TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'pending', next_attempt REAL NOT NULL DEFAULT 0, content TEXT
+                    state TEXT NOT NULL DEFAULT 'pending', next_attempt REAL NOT NULL DEFAULT 0, content TEXT,
+                    updated_at REAL,
+                    origin_device_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS reports_range ON reports(kind, start, end);
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value REAL NOT NULL);
@@ -109,6 +111,13 @@ final class JournalStore: @unchecked Sendable {
                 try script("UPDATE events SET updated_at = MAX(start, end) WHERE updated_at IS NULL;")
             }
             try script("CREATE INDEX IF NOT EXISTS events_updated_at ON events(updated_at);")
+            let reportColumns = Set(try query("PRAGMA table_info(reports)", row: { Self.text($0, 1) }))
+            if !reportColumns.contains("updated_at") {
+                try script("ALTER TABLE reports ADD COLUMN updated_at REAL;")
+            }
+            if !reportColumns.contains("origin_device_id") {
+                try script("ALTER TABLE reports ADD COLUMN origin_device_id TEXT;")
+            }
         } catch {
             sqlite3_close(handle)
             throw error
@@ -465,9 +474,12 @@ final class JournalStore: @unchecked Sendable {
     }
 
     func save(_ report: ReportContent, for period: ReportPeriod) throws {
-        let content = String(decoding: try JSONEncoder().encode(report), as: UTF8.self)
-        try execute("UPDATE reports SET state = 'ready', content = ?, next_attempt = 0 WHERE id = ?",
-                    [content, period.id])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let content = String(decoding: try encoder.encode(report), as: UTF8.self)
+        let now = Date()
+        try execute("UPDATE reports SET state = 'ready', content = ?, next_attempt = 0, updated_at = ?, origin_device_id = ? WHERE id = ?",
+                    [content, now, localDeviceID, period.id])
     }
 
     func fail(_ period: ReportPeriod, retry: Date) throws {
@@ -565,9 +577,38 @@ final class JournalStore: @unchecked Sendable {
         }
     }
 
-    func readyReportsForSync() throws -> [StoredReport] {
-        try query("SELECT * FROM reports WHERE state = 'ready' AND content IS NOT NULL ORDER BY start ASC",
-                  row: Self.report)
+    struct SyncableReport: Sendable {
+        let report: StoredReport
+        let contentJSON: String
+        let updatedAt: Date
+        let originDeviceID: String
+    }
+
+    struct RemoteSyncReport: Sendable {
+        let report: StoredReport
+        let updatedAt: Date
+        let originDeviceID: String
+    }
+
+    func localReadyReportsForSync() throws -> [SyncableReport] {
+        try query("""
+            SELECT id, kind, start, end, state, next_attempt, content, updated_at, origin_device_id
+            FROM reports
+            WHERE state = 'ready' AND content IS NOT NULL
+              AND (origin_device_id IS NULL OR origin_device_id = ?)
+            ORDER BY start ASC
+            """, [localDeviceID]) { row -> SyncableReport? in
+            guard let stored = Self.report(row), let rawJSON = Self.text(row, 6) else { return nil }
+            let colCount = sqlite3_column_count(row)
+            let updatedAt: Date
+            if colCount > 7 && sqlite3_column_type(row, 7) != SQLITE_NULL {
+                updatedAt = Self.date(row, 7)
+            } else {
+                updatedAt = stored.period.end
+            }
+            let origin = (colCount > 8 ? Self.text(row, 8) : nil) ?? localDeviceID
+            return SyncableReport(report: stored, contentJSON: rawJSON, updatedAt: updatedAt, originDeviceID: origin)
+        }
     }
 
     func applyRemoteChunk(
@@ -575,7 +616,7 @@ final class JournalStore: @unchecked Sendable {
         chunkName: String,
         events: [JournalEvent],
         deletedEventIDs: [String],
-        reports: [StoredReport],
+        reports: [RemoteSyncReport],
         importedAt: Date = Date()
     ) throws -> (eventsApplied: Int, deletionsApplied: Int, reportsApplied: Int) {
         var eventsApplied = 0
@@ -640,17 +681,40 @@ final class JournalStore: @unchecked Sendable {
                 }
             }
 
-            for report in reports {
+            let reportEncoder = JSONEncoder()
+            reportEncoder.outputFormatting = [.sortedKeys]
+            for incoming in reports {
+                let report = incoming.report
                 guard report.state == .ready, let content = report.content else { continue }
-                let existingState = try query("SELECT state FROM reports WHERE id = ?", [report.period.id], row: { Self.text($0, 0) }).first
-                if existingState == "ready" { continue }
-                let json = String(decoding: try JSONEncoder().encode(content), as: UTF8.self)
+                let json = String(decoding: try reportEncoder.encode(content), as: UTF8.self)
+                let existing = try query(
+                    "SELECT state, updated_at, content, origin_device_id FROM reports WHERE id = ?",
+                    [report.period.id]
+                ) { row -> (state: String, updatedAt: Double, content: String?, origin: String?)? in
+                    guard let state = Self.text(row, 0) else { return nil }
+                    let ts = sqlite3_column_type(row, 1) == SQLITE_NULL ? 0 : sqlite3_column_double(row, 1)
+                    return (state, ts, Self.text(row, 2), Self.text(row, 3))
+                }.first
+
+                let remoteTS = incoming.updatedAt.timeIntervalSince1970
+                if let existing, existing.state == "ready" {
+                    // Only overwrite an existing ready report when the remote copy is strictly newer and differs.
+                    guard existing.content != json, remoteTS > existing.updatedAt else { continue }
+                }
+
                 try execute("""
-                    INSERT INTO reports(id, kind, start, end, state, next_attempt, content)
-                    VALUES (?, ?, ?, ?, 'ready', 0, ?)
-                    ON CONFLICT(id) DO UPDATE SET state = 'ready', content = excluded.content, next_attempt = 0
-                    WHERE reports.state != 'ready'
-                    """, [report.period.id, report.period.kind.rawValue, report.period.start, report.period.end, json])
+                    INSERT INTO reports(id, kind, start, end, state, next_attempt, content, updated_at, origin_device_id)
+                    VALUES (?, ?, ?, ?, 'ready', 0, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        state = 'ready',
+                        content = excluded.content,
+                        next_attempt = 0,
+                        updated_at = excluded.updated_at,
+                        origin_device_id = excluded.origin_device_id
+                    """, [
+                    report.period.id, report.period.kind.rawValue, report.period.start, report.period.end,
+                    json, incoming.updatedAt, incoming.originDeviceID
+                ])
                 reportsApplied += 1
             }
 

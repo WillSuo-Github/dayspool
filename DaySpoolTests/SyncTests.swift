@@ -224,4 +224,115 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(try storeB.event(id: "e1"))
         XCTAssertNil(try storeB.event(id: "o1"))
     }
+
+    func testRegeneratedReportOverwritesPeerAndDoesNotBounceBack() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-report-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeA = try JournalStore(path: ":memory:", deviceID: "mac-a", deviceName: "MacBook Pro")
+        let storeB = try JournalStore(path: ":memory:", deviceID: "mac-b", deviceName: "Mac mini")
+        let key = SyncCrypto.generateKey()
+        let config = SyncConfig(folderURL: root, includeTextAndOCR: true, includeReports: true, key: key)
+
+        let start = Date(timeIntervalSince1970: 1_765_100_000)
+        let period = ReportPeriod(kind: .day, start: start, end: start.addingTimeInterval(86_400))
+        try storeA.enqueue(period)
+        try storeA.save(.init(
+            items: [.init(project: "DaySpool", update: "Version 1 summary", status: .inProgress, evidenceIDs: ["e1"])],
+            headline: "V1 headline"
+        ), for: period)
+
+        // Mac A exports v1 -> Mac B imports v1
+        let exp1 = try SyncEngine.sync(store: storeA, config: config)
+        XCTAssertEqual(exp1.exportedReports, 1)
+        let imp1 = try SyncEngine.sync(store: storeB, config: config)
+        XCTAssertEqual(imp1.importedReports, 1)
+        XCTAssertEqual(imp1.exportedReports, 0)
+        XCTAssertEqual(try storeB.reports(kind: .day).first?.content?.headline, "V1 headline")
+
+        // Subsequent sync on Mac B must NEVER bounce Mac A's report back to Mac B's chunks
+        let bounceCheck = try SyncEngine.sync(store: storeB, config: config)
+        XCTAssertEqual(bounceCheck.exportedReports, 0)
+
+        // Mac A regenerates the same period with v2 content
+        Thread.sleep(forTimeInterval: 0.02)
+        try storeA.resetReport(period)
+        try storeA.save(.init(
+            items: [.init(project: "DaySpool", update: "Version 2 richer summary", status: .completed, evidenceIDs: ["e1"])],
+            headline: "V2 regenerated headline"
+        ), for: period)
+
+        let exp2 = try SyncEngine.sync(store: storeA, config: config)
+        XCTAssertEqual(exp2.exportedReports, 1)
+
+        // Mac B overwrites v1 with v2 and still does not re-export it
+        let imp2 = try SyncEngine.sync(store: storeB, config: config)
+        XCTAssertEqual(imp2.importedReports, 1)
+        XCTAssertEqual(imp2.exportedReports, 0)
+        let updated = try XCTUnwrap(storeB.reports(kind: .day).first?.content)
+        XCTAssertEqual(updated.headline, "V2 regenerated headline")
+        XCTAssertEqual(updated.items.first?.update, "Version 2 richer summary")
+    }
+
+    func testExportThrottleCompactionAndICloudPlaceholderDetection() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-compact-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeA = try JournalStore(path: ":memory:", deviceID: "mac-a", deviceName: "MacBook Pro")
+        let storeB = try JournalStore(path: ":memory:", deviceID: "mac-b", deviceName: "Mac mini")
+        let storeC = try JournalStore(path: ":memory:", deviceID: "mac-c", deviceName: "Fresh Mac")
+        let key = SyncCrypto.generateKey()
+
+        // 1. Export 3 separate small chunks on Mac A
+        let t0 = Date(timeIntervalSince1970: 1_765_200_000)
+        try storeA.insert(JournalEvent(id: "a1", kind: .activity, start: t0, end: t0.addingTimeInterval(30),
+                                       bundleID: "com.test.app", appName: "TestApp", window: "Doc 1"))
+        _ = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: key, compactThreshold: 0))
+
+        // 2. Throttle check: within exportMinInterval (300s), a single routine event is deferred
+        try storeA.insert(JournalEvent(id: "a2", kind: .activity, start: t0.addingTimeInterval(40), end: t0.addingTimeInterval(60),
+                                       bundleID: "com.test.app", appName: "TestApp", window: "Doc 2"))
+        let throttled = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: key, exportMinInterval: 300, compactThreshold: 0))
+        XCTAssertEqual(throttled.exportedEvents, 0)
+
+        // Forced export flushes a2 immediately
+        let flushed = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: key, exportMinInterval: 0, compactThreshold: 0))
+        XCTAssertEqual(flushed.exportedEvents, 1)
+
+        // Delete a2 -> deletions bypass throttle and flush immediately, creating chunk #3
+        if let a2 = try storeA.event(id: "a2") { try storeA.remove(a2) }
+        let delFlush = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: key, exportMinInterval: 300, compactThreshold: 0))
+        XCTAssertEqual(delFlush.exportedDeletions, 1)
+
+        // 3. Compaction merges all 3 old small chunks into 1 compacted chunk and removes the 3 old files
+        let compactRes = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: key, compactThreshold: 3, compactMinAge: 0))
+        XCTAssertEqual(compactRes.compactedChunks, 3)
+
+        let chunksDirA = root.appendingPathComponent("devices/mac-a/chunks", isDirectory: true)
+        let remaining = try FileManager.default.contentsOfDirectory(at: chunksDirA, includingPropertiesForKeys: nil)
+        XCTAssertEqual(remaining.count, 1)
+        XCTAssertTrue(remaining[0].lastPathComponent.contains("-compact-"))
+
+        // Fresh Mac C importing only the compacted chunk gets a1 and respects deletion of a2
+        let impC = try SyncEngine.sync(store: storeC, config: SyncConfig(folderURL: root, key: key))
+        XCTAssertEqual(impC.importedEvents, 1)
+        XCTAssertNotNil(try storeC.event(id: "a1"))
+        XCTAssertNil(try storeC.event(id: "a2"))
+
+        // 4. iCloud evicted placeholder detection
+        XCTAssertEqual(
+            SyncEngine.iCloudPlaceholderLogicalName(".000005-abcd1234.dschunk.enc.icloud"),
+            "000005-abcd1234.dschunk.enc"
+        )
+        XCTAssertNil(SyncEngine.iCloudPlaceholderLogicalName(".DS_Store"))
+        let fakePlaceholder = chunksDirA.appendingPathComponent(".000099-deadbeef.dschunk.enc.icloud")
+        try Data().write(to: fakePlaceholder)
+        let impB = try SyncEngine.sync(store: storeB, config: SyncConfig(folderURL: root, key: key))
+        XCTAssertEqual(impB.downloadingICloudChunks, 1)
+        XCTAssertEqual(impB.skippedMismatchedChunks, 0)
+    }
 }

@@ -46,6 +46,10 @@ struct ActivityBlock: Identifiable, Equatable, Sendable {
         sessions + edits + ocrs
     }
 
+    var primaryDeviceID: String? {
+        sessions.compactMap(\.deviceID).first { !$0.isEmpty }
+    }
+
     var primaryDeviceName: String? {
         sessions.compactMap(\.deviceName).first { !$0.isEmpty }
     }

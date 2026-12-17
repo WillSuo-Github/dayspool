@@ -920,7 +920,7 @@ final class DaySpoolModel {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: syncFolderPath)])
     }
 
-    func syncNow() {
+    func syncNow(forceExport: Bool = true) {
         guard !testing, fixtureWindow == nil, let store, !syncing else { return }
         guard !syncFolderPath.isEmpty else {
             syncError = "Choose a synced folder first."
@@ -937,7 +937,8 @@ final class DaySpoolModel {
             folderURL: URL(fileURLWithPath: syncFolderPath, isDirectory: true),
             includeTextAndOCR: syncIncludeTextAndOCR,
             includeReports: syncIncludeReports,
-            key: key
+            key: key,
+            exportMinInterval: forceExport ? 0 : 300
         )
         syncing = true
         syncError = nil
@@ -956,6 +957,8 @@ final class DaySpoolModel {
                 let importedTotal = result.importedEvents + result.importedDeletions + result.importedReports
                 if exportedTotal > 0 { parts.append("Sent \(exportedTotal)") }
                 if importedTotal > 0 { parts.append("Received \(importedTotal)") }
+                if result.downloadingICloudChunks > 0 { parts.append("Downloading \(result.downloadingICloudChunks) from iCloud") }
+                if result.compactedChunks > 0 { parts.append("Compacted \(result.compactedChunks)") }
                 if parts.isEmpty { parts.append("Up to date") }
                 if result.peers.count > 1 { parts.append("\(result.peers.count) devices") }
                 self.lastSyncSummary = parts.joined(separator: " · ")
@@ -1135,7 +1138,7 @@ final class DaySpoolModel {
         let now = Date()
         do {
             if syncEnabled, !syncing, now >= nextSyncAt {
-                syncNow()
+                syncNow(forceExport: false)
             }
             if now >= nextQueueScan {
                 try store.enqueueClosed(now: now.addingTimeInterval(-45), calendar: calendar)
@@ -1183,6 +1186,9 @@ final class DaySpoolModel {
                 try Task.checkCancellation()
                 try store.save(output, for: report.period)
                 self?.statusMessage = nil
+                if let self, self.syncEnabled, self.syncIncludeReports {
+                    self.syncNow(forceExport: true)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 let retry = Date().addingTimeInterval(5 * 60)
