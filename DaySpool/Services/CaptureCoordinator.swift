@@ -11,6 +11,7 @@ struct CaptureOptions {
     var ocrEnabled = false
     var filesEnabled = false
     var excludedApps: Set<String> = []
+    var syncFolderPath: String = ""
 }
 
 @MainActor
@@ -39,10 +40,16 @@ final class CaptureCoordinator {
 
     private var field: AXUIElement?
     private var fieldFocus: FocusSnapshot?
+    private var activeFieldIsAddressBar = false
     private var fastTextTimer: Timer?
     private var commitKeyMonitor: Any?
     private var lastReturnPressedAt: Date?
     private var suspendedDraft: SuspendedDraft?
+    private var lastCommittedEdit: (id: String, sessionID: String, body: String, at: Date)?
+    private var emptyWindowTicks = 0
+    private var lastBrowserURLCheck = Date.distantPast
+    private var cachedBrowserURL: (pid: pid_t, rawTitle: String, url: String?)?
+    private var activeSyncExclusion: String = ""
     private lazy var valueObserver = AXValueObserver(
         onValueChanged: { [weak self] in
             self?.sampleActiveFieldImmediately()
@@ -149,16 +156,52 @@ final class CaptureCoordinator {
             endSession()
             return
         }
-        let focus = AXIsProcessTrusted() ? AccessibilityReader.focus(pid: app.processIdentifier) : nil
+        let isBrowser = AccessibilityReader.isBrowser(bundleID: id)
+        let shouldQueryBrowserURL = isBrowser && (sessionPID != app.processIdentifier || now.timeIntervalSince(lastBrowserURLCheck) >= 3.0)
+        let focus = AXIsProcessTrusted()
+            ? AccessibilityReader.focus(pid: app.processIdentifier, bundleID: id, includeBrowserURL: shouldQueryBrowserURL)
+            : nil
         if let fixtureWindow, focus?.window?.title != fixtureWindow {
             fixtureStage("window", "waiting for exact accessible fixture window")
             endSession()
             return
         }
         fixtureStage("window", "matched the fixture window")
-        let title = focus.flatMap { !$0.isProtected ? $0.window?.title : nil } ?? ""
+        let rawTitle = focus.flatMap { !$0.isProtected ? $0.window?.title : nil } ?? ""
+        let activeBrowserURL: String?
+        if isBrowser, focus?.isProtected != true {
+            if shouldQueryBrowserURL {
+                lastBrowserURLCheck = now
+                cachedBrowserURL = (app.processIdentifier, rawTitle, focus?.browserURL)
+                activeBrowserURL = focus?.browserURL
+            } else if let cached = cachedBrowserURL, cached.pid == app.processIdentifier, cached.rawTitle == rawTitle {
+                activeBrowserURL = cached.url
+            } else if AXIsProcessTrusted() {
+                // Window title changed within the 3s window: refresh URL immediately.
+                let refreshed = AccessibilityReader.focus(pid: app.processIdentifier, bundleID: id, includeBrowserURL: true)
+                lastBrowserURLCheck = now
+                cachedBrowserURL = (app.processIdentifier, rawTitle, refreshed?.browserURL)
+                activeBrowserURL = refreshed?.browserURL
+            } else {
+                activeBrowserURL = nil
+            }
+        } else {
+            activeBrowserURL = nil
+        }
+
+        let enrichedTitle = AccessibilityReader.enrichedWindowTitle(title: rawTitle, browserURL: activeBrowserURL)
         // Protected fields suppress all content and start a new metadata-only segment.
-        let window = String(title.prefix(240))
+        var window = String(enrichedTitle.prefix(240))
+        // Anti-shatter: ignore brief (<= 2s) transient empty titles from the same app process.
+        if session?.bundleID == id && sessionPID == app.processIdentifier && window.isEmpty && !(session?.window.isEmpty ?? true) {
+            emptyWindowTicks += 1
+            if emptyWindowTicks <= 4, let existingWindow = session?.window {
+                window = existingWindow
+            }
+        } else {
+            emptyWindowTicks = 0
+        }
+
         if session?.bundleID != id || sessionPID != app.processIdentifier || session?.window != window {
             flushObservedEdit()
             endSession()
@@ -204,9 +247,13 @@ final class CaptureCoordinator {
     }
 
     private func setFileRecording(_ enabled: Bool) {
-        guard enabled != (fileGeneration != nil) else { return }
+        let syncPath = options.syncFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let policyChanged = enabled && syncPath != activeSyncExclusion
+        guard enabled != (fileGeneration != nil) || policyChanged else { return }
+        activeSyncExclusion = syncPath
         fileGeneration = enabled ? UUID() : nil
-        fileMonitor.setRecording(fileGeneration)
+        let policy = FileChangePolicy.desktop(extraExclusions: syncPath.isEmpty ? [] : [syncPath])
+        fileMonitor.setRecording(fileGeneration, policy: policy)
     }
 
     private func handleFiles(_ update: FileChangeMonitor.Update, generation: UUID) {
@@ -237,7 +284,7 @@ final class CaptureCoordinator {
     private func handleFocusElementChanged() {
         guard options.active, options.textEnabled, suspended.isEmpty, !screenLocked,
               let pid = sessionPID, let session, AXIsProcessTrusted(),
-              let focus = AccessibilityReader.focus(pid: pid) else { return }
+              let focus = AccessibilityReader.focus(pid: pid, bundleID: session.bundleID) else { return }
         let now = Date()
         if focus.canReadText {
             sampleText(focus, pid: pid, now: now)
@@ -293,6 +340,7 @@ final class CaptureCoordinator {
                 // Electron/web editors sometimes swap AXUIElement handles mid-sentence.
                 field = next
                 fieldFocus = focus
+                activeFieldIsAddressBar = focus.isAddressBar
                 valueObserver.observe(pid: pid, element: next)
                 ensureCommitKeyMonitor()
             } else if let suspended = suspendedDraft,
@@ -304,6 +352,7 @@ final class CaptureCoordinator {
                 suspendedDraft = nil
                 field = next
                 fieldFocus = focus
+                activeFieldIsAddressBar = focus.isAddressBar
                 valueObserver.observe(pid: pid, element: next)
                 ensureCommitKeyMonitor()
             } else {
@@ -311,6 +360,7 @@ final class CaptureCoordinator {
                 flushObservedEdit()
                 field = next
                 fieldFocus = focus
+                activeFieldIsAddressBar = focus.isAddressBar
                 valueObserver.observe(pid: pid, element: next)
                 ensureCommitKeyMonitor()
                 textDraft.reset(to: text)
@@ -319,6 +369,7 @@ final class CaptureCoordinator {
             }
         } else {
             fieldFocus = focus
+            activeFieldIsAddressBar = focus.isAddressBar
             valueObserver.observe(pid: pid, element: next)
             ensureCommitKeyMonitor()
         }
@@ -334,11 +385,12 @@ final class CaptureCoordinator {
         }
         // If Electron/web replaced the AXUIElement handle, refresh focus once.
         guard let pid = sessionPID, AXIsProcessTrusted(),
-              let fresh = AccessibilityReader.focus(pid: pid), fresh.canReadText,
+              let fresh = AccessibilityReader.focus(pid: pid, bundleID: session?.bundleID), fresh.canReadText,
               let element = fresh.element,
               let state = AccessibilityReader.readTextState(fresh) else { return }
         field = element
         fieldFocus = fresh
+        activeFieldIsAddressBar = fresh.isAddressBar
         valueObserver.observe(pid: pid, element: element)
         processTextObservation(committed: state.committed, raw: state.raw, isComposing: state.isComposing, now: Date())
     }
@@ -416,11 +468,31 @@ final class CaptureCoordinator {
 
     private func applyDraftAction(_ action: TextDraftBuffer.Action) {
         guard case let .upsert(existingID, body, date, finalized) = action, let session else { return }
+        // Ignore auto-populated browser URLs in address bars (tab switches, NTP redirects),
+        // while keeping genuine typed search queries.
+        if activeFieldIsAddressBar && FocusSnapshot.looksLikeAutoFilledAddress(body) {
+            return
+        }
         if let existingID {
             do {
                 try store.updateEventBody(existingID, body: body, end: date)
+                lastCommittedEdit = (existingID, session.id, body, date)
                 onChange()
                 fixtureStage("text", "updated text change in journal")
+            } catch {
+                onError("Could not update captured text.")
+            }
+        } else if let prev = lastCommittedEdit,
+                  prev.sessionID == session.id,
+                  date.timeIntervalSince(prev.at) <= 12,
+                  Self.isQuickCorrection(previous: prev.body, current: body) {
+            // Merge rapid typo retries (e.g. "/boot" -> "/bo" -> "/boost" or "luni" -> "lumi") in-place.
+            do {
+                try store.updateEventBody(prev.id, body: body, end: date)
+                lastCommittedEdit = (prev.id, session.id, body, date)
+                if !finalized { textDraft.activeEditID = prev.id }
+                onChange()
+                fixtureStage("text", "merged quick typo correction in journal")
             } catch {
                 onError("Could not update captured text.")
             }
@@ -429,6 +501,7 @@ final class CaptureCoordinator {
                                      appName: session.appName, window: session.window, body: body, sessionID: session.id)
             do {
                 try store.insert(event)
+                lastCommittedEdit = (event.id, session.id, body, date)
                 if !finalized { textDraft.activeEditID = event.id }
                 onChange()
                 fixtureStage("text", "submitted text change to journal")
@@ -438,14 +511,47 @@ final class CaptureCoordinator {
         }
     }
 
+    /// Detects rapid in-place typo/prefix retries like `/boot` -> `/bo` -> `/boost` or `luni` -> `lumi`.
+    nonisolated static func isQuickCorrection(previous: String, current: String) -> Bool {
+        let a = previous.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty, !b.isEmpty, a != b,
+              a.count <= 40, b.count <= 40,
+              !a.contains("\n"), !b.contains("\n") else {
+            return false
+        }
+        let minLen = min(a.count, b.count)
+        guard minLen >= 2 else { return false }
+        if a.hasPrefix(b) || b.hasPrefix(a) { return true }
+        let sharedPrefix = zip(a, b).prefix(while: { $0 == $1 }).count
+        guard sharedPrefix >= 2 else { return false }
+        return levenshteinDistance(Array(a), Array(b)) <= 2
+    }
+
+    private nonisolated static func levenshteinDistance(_ a: [Character], _ b: [Character]) -> Int {
+        var prev = Array(0...b.count)
+        var curr = Array(repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            curr[0] = i
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[b.count]
+    }
+
     private func clearText() {
         stopFastTextSampling()
         stopCommitKeyMonitor()
         valueObserver.stop()
         field = nil
         fieldFocus = nil
+        activeFieldIsAddressBar = false
         suspendedDraft = nil
         lastReturnPressedAt = nil
+        lastCommittedEdit = nil
         textDraft.reset(to: "")
     }
 
@@ -463,7 +569,11 @@ final class CaptureCoordinator {
                 guard let self, !Task.isCancelled, self.ocrToken == token, self.session?.id == session.id,
                       self.options.active, self.suspended.isEmpty, !self.screenLocked, CGPreflightScreenCaptureAccess(),
                       self.fixtureWindow != nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                      let focus = AccessibilityReader.focus(pid: pid), focus.canCaptureWindow, focus.window == target
+                      let focus = AccessibilityReader.focus(pid: pid, bundleID: session.bundleID),
+                      focus.canCaptureWindow, let current = focus.window,
+                      abs(current.frame.width - target.frame.width) <= 12,
+                      abs(current.frame.height - target.frame.height) <= 12,
+                      (target.title.isEmpty || current.title.isEmpty || current.title == target.title)
                 else { return }
                 guard let snapshot else {
                     self.fixtureStage("ocr", "window match absent or screenshot unchanged")

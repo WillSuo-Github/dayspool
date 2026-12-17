@@ -25,6 +25,19 @@ final class FileActivityTests: XCTestCase {
         XCTAssertNil(policy.acceptedPath("/opt/homebrew/Library/Taps/homebrew/formula.rb"))
         XCTAssertEqual(policy.acceptedPath("/Users/example/files/code/project/main.swift"),
                        "/Users/example/files/code/project/main.swift")
+
+        // Sync folder, iCloud metadata, Music library, and temp download artifacts are excluded.
+        let withSync = FileChangePolicy.desktop(
+            home: "/Users/example",
+            extraExclusions: ["/Users/example/Documents/DaySpool", "/Users/example/Library/CloudStorage/Drive/DaySpool"]
+        )
+        XCTAssertNil(withSync.acceptedPath("/Users/example/Documents/DaySpool/devices/abc/device.json"))
+        XCTAssertNil(withSync.acceptedPath("/Users/example/Library/CloudStorage/Drive/DaySpool/devices/abc/000001.dschunk.enc"))
+        XCTAssertNil(withSync.acceptedPath("/Users/example/Documents/other/000001.dschunk.enc"))
+        XCTAssertNil(withSync.acceptedPath("/Users/example/Documents/.foo.icloud"))
+        XCTAssertNil(withSync.acceptedPath("/Users/example/Downloads/.ARK85ZXQ4Z.com.t3tools.t3code.W0OPC8"))
+        XCTAssertNil(withSync.acceptedPath("/Users/example/Music/Music/Music Library.musiclibrary/Library.musicdb"))
+        XCTAssertNil(withSync.acceptedPath("/Users/example/Library/Mobile Documents/com~apple~CloudDocs/note.txt"))
     }
 
     func testAutosavesMergeAndLargeFoldersAreCompacted() throws {

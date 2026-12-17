@@ -448,7 +448,8 @@ final class DaySpoolModel {
         defaults.set(ocrEnabled, forKey: "ocrEnabled")
         defaults.set(excludedApps.sorted(), forKey: "excludedApps")
         capture?.configure(.init(active: isRecording, textEnabled: textEnabled, ocrEnabled: ocrEnabled,
-                                 filesEnabled: filesEnabled, excludedApps: excludedApps))
+                                 filesEnabled: filesEnabled, excludedApps: excludedApps,
+                                 syncFolderPath: syncFolderPath))
         refreshPermissions()
     }
 
@@ -883,6 +884,7 @@ final class DaySpoolModel {
             defaults.set(false, forKey: "syncEnabled")
         }
         syncError = nil
+        applyCaptureSettings()
         refreshSyncPeers()
         if syncEnabled { syncNow() }
     }

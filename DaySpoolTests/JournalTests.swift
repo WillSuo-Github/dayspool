@@ -481,6 +481,42 @@ final class JournalTests: XCTestCase {
         XCTAssertEqual(sampled.first?.kind, .edit)
     }
 
+    func testBrowserURLCleaningAddressFilterAndQuickCorrectionMerge() {
+        // Strips scheme, www., query tokens, and fragments.
+        XCTAssertEqual(
+            AccessibilityReader.cleanBrowserURL("https://www.github.com/WillSuo-Github/dayspool/pull/12?token=secret#diff"),
+            "github.com/WillSuo-Github/dayspool/pull/12"
+        )
+        XCTAssertEqual(AccessibilityReader.cleanBrowserURL("https://x.com/home/"), "x.com/home")
+        XCTAssertNil(AccessibilityReader.cleanBrowserURL("chrome://whats-new/?auto=true"))
+        XCTAssertNil(AccessibilityReader.cleanBrowserURL("file:///Users/test/a.html"))
+
+        // Enriches generic browser titles without duplicating when already present.
+        XCTAssertEqual(
+            AccessibilityReader.enrichedWindowTitle(title: "Personal — Home / X", browserURL: "x.com/home"),
+            "Personal — Home / X · x.com/home"
+        )
+        XCTAssertEqual(
+            AccessibilityReader.enrichedWindowTitle(title: "github.com/WillSuo-Github/dayspool", browserURL: "github.com/WillSuo-Github/dayspool"),
+            "github.com/WillSuo-Github/dayspool"
+        )
+
+        // Address bar auto-populated URLs are filtered, real search queries are kept.
+        XCTAssertTrue(FocusSnapshot.looksLikeAutoFilledAddress("chrome://whats-new/?auto=true"))
+        XCTAssertTrue(FocusSnapshot.looksLikeAutoFilledAddress("https://x.com"))
+        XCTAssertTrue(FocusSnapshot.looksLikeAutoFilledAddress("drive.google.com/open?id=123&usp=chrome_ntp"))
+        XCTAssertFalse(FocusSnapshot.looksLikeAutoFilledAddress("lumi"))
+        XCTAssertFalse(FocusSnapshot.looksLikeAutoFilledAddress("swift accessibility electron"))
+
+        // Quick typo retries merge while unrelated replies stay separate.
+        XCTAssertTrue(CaptureCoordinator.isQuickCorrection(previous: "/boot", current: "/bo"))
+        XCTAssertTrue(CaptureCoordinator.isQuickCorrection(previous: "/bo", current: "/boost"))
+        XCTAssertTrue(CaptureCoordinator.isQuickCorrection(previous: "/boot", current: "/boost"))
+        XCTAssertTrue(CaptureCoordinator.isQuickCorrection(previous: "luni", current: "lumi"))
+        XCTAssertFalse(CaptureCoordinator.isQuickCorrection(previous: "需要", current: "好的"))
+        XCTAssertFalse(CaptureCoordinator.isQuickCorrection(previous: "可以", current: "提交并推送吧"))
+    }
+
     private var utcCalendar: Calendar {
         var calendar = Calendar(identifier: .iso8601)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!

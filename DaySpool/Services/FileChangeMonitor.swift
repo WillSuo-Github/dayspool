@@ -18,7 +18,7 @@ final class FileChangeMonitor: @unchecked Sendable {
 
     private let worker = DispatchQueue(label: "com.willsuo.dayspool.files", qos: .utility)
     private let root: String
-    private let policy: FileChangePolicy
+    private var policy: FileChangePolicy
     private let latency: TimeInterval
     private let batchInterval: TimeInterval
     private let receive: @Sendable (UUID, Update) -> Void
@@ -46,9 +46,10 @@ final class FileChangeMonitor: @unchecked Sendable {
         self.receive = receive
     }
 
-    func setRecording(_ generation: UUID?) {
+    func setRecording(_ generation: UUID?, policy newPolicy: FileChangePolicy? = nil) {
         worker.async { [self] in
             close()
+            if let newPolicy { self.policy = newPolicy }
             guard let generation else { return }
             self.generation = generation
             open(generation)

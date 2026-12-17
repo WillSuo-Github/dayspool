@@ -12,10 +12,20 @@ struct FocusSnapshot {
     let role: String?
     let subrole: String?
     var fieldHint: String? = nil
+    var browserURL: String? = nil
 
     var canReadText: Bool {
         guard window != nil, !isProtected, let role else { return false }
         return role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String)
+    }
+
+    var isAddressBar: Bool {
+        guard role == (kAXTextFieldRole as String), let hint = fieldHint?.lowercased() else { return false }
+        let markers = [
+            "address and search", "web_browser_address", "smart search field",
+            "omnibox", "location", "地址和搜索", "地址栏"
+        ]
+        return markers.contains { hint.contains($0) }
     }
 
     var canCaptureWindow: Bool {
@@ -43,9 +53,39 @@ struct FocusSnapshot {
         ]
         return markers.contains { hint.localizedCaseInsensitiveContains($0) }
     }
+
+    /// Filters out browser-internal or auto-populated URL strings in address bars (e.g. tab switch to
+    /// `chrome://whats-new/?auto=true` or `https://...`) while keeping real user search queries.
+    static func looksLikeAutoFilledAddress(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        let schemes = ["http://", "https://", "chrome://", "about:", "edge://", "brave://", "arc://", "safari-", "file://", "data:"]
+        if schemes.contains(where: { lower.hasPrefix($0) }) { return true }
+        if lower.contains("://") || lower.contains("usp=chrome_ntp") { return true }
+        // Bare domain/path with no spaces (e.g. "drive.google.com/open?id=...") auto-filled on tab switch.
+        if !lower.contains(" "), lower.contains("/"), lower.contains(".") {
+            return true
+        }
+        return false
+    }
 }
 
 enum AccessibilityReader {
+    private static let lock = NSLock()
+    private static var enabledAXPIDs: Set<pid_t> = []
+
+    private static let chromiumBrowserBundles: Set<String> = [
+        "com.google.chrome", "com.google.chrome.canary", "org.chromium.chromium",
+        "com.brave.browser", "com.microsoft.edgemac", "company.thebrowser.browser",
+        "com.vivaldi.vivaldi", "com.operasoftware.opera", "company.thebrowser.dia",
+        "ai.perplexity.comet"
+    ]
+
+    private static let browserBundles: Set<String> = chromiumBrowserBundles.union([
+        "com.apple.safari", "com.apple.safaritechnologypreview", "org.mozilla.firefox", "app.zen-browser.zen"
+    ])
+
     static var permissionName: String {
         if #available(macOS 27.0, *) { return "Device Control and Data Access" }
         return "Accessibility"
@@ -56,25 +96,105 @@ enum AccessibilityReader {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    static func focus(pid: pid_t) -> FocusSnapshot? {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.15)
-        guard let window = element(app, kAXFocusedWindowAttribute) ?? element(app, kAXMainWindowAttribute) else {
+    /// Activates Chromium/Electron accessibility trees once per process so focused text fields
+    /// in Electron apps (T3 Code, Slack, VS Code, Cursor, etc.) and Chrome web pages are readable.
+    static func ensureAccessibilityEnabled(app: AXUIElement, pid: pid_t, bundleID: String?) {
+        lock.lock()
+        let alreadyEnabled = enabledAXPIDs.contains(pid)
+        if !alreadyEnabled {
+            if enabledAXPIDs.count > 256 { enabledAXPIDs.removeAll() }
+            enabledAXPIDs.insert(pid)
+        }
+        lock.unlock()
+        guard !alreadyEnabled else { return }
+
+        // Electron/Chromium apps expose AXManualAccessibility = false until enabled.
+        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if let bundle = bundleID?.lowercased(), chromiumBrowserBundles.contains(bundle) {
+            _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+    }
+
+    static func isBrowser(bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return browserBundles.contains(bundleID.lowercased())
+    }
+
+    /// Strips scheme, query params, and fragments so only safe host + path is recorded.
+    static func cleanBrowserURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              var host = url.host?.lowercased(), !host.isEmpty else {
             return nil
         }
-        let title = value(window, kAXTitleAttribute) as? String ?? ""
-        let position = value(window, kAXPositionAttribute)
-        let size = value(window, kAXSizeAttribute)
-        var origin = CGPoint.zero, bounds = CGSize.zero
-        let frame: FocusedWindow?
-        if let position, let size, CFGetTypeID(position) == AXValueGetTypeID(),
-           CFGetTypeID(size) == AXValueGetTypeID(),
-           AXValueGetValue(position as! AXValue, .cgPoint, &origin),
-           AXValueGetValue(size as! AXValue, .cgSize, &bounds), bounds.width > 0, bounds.height > 0 {
-            frame = FocusedWindow(title: title, frame: CGRect(origin: origin, size: bounds))
-        } else {
-            frame = nil
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        var path = url.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if path == "/" { path = "" }
+        let combined = host + path
+        return combined.count > 72 ? String(combined.prefix(72)) + "…" : combined
+    }
+
+    static func enrichedWindowTitle(title: String, browserURL: String?) -> String {
+        guard let browserURL, !browserURL.isEmpty else { return title }
+        if title.isEmpty { return browserURL }
+        if title.localizedCaseInsensitiveContains(browserURL) { return title }
+        if let host = browserURL.split(separator: "/").first,
+           browserURL == String(host),
+           title.localizedCaseInsensitiveContains(String(host)) {
+            return title
         }
+        return "\(title) · \(browserURL)"
+    }
+
+    /// Fallback using CoreGraphics on-screen window metadata when AX returns no window or an empty title
+    /// (common in Zoom, Countly, TestFlight, ChatGPT, and custom-chrome SwiftUI/Electron panels).
+    static func topVisibleWindow(pid: pid_t) -> FocusedWindow? {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for entry in rawList {
+            guard let ownerPID = entry[kCGWindowOwnerPID as String] as? Int32, ownerPID == pid else { continue }
+            let layer = entry[kCGWindowLayer as String] as? Int ?? 0
+            guard layer == 0 else { continue }
+            let alpha = entry[kCGWindowAlpha as String] as? Double ?? 1.0
+            guard alpha > 0.05 else { continue }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 80, bounds.height >= 60 else { continue }
+            let title = (entry[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return FocusedWindow(title: title, frame: bounds)
+        }
+        return nil
+    }
+
+    static func focus(pid: pid_t, bundleID: String? = nil, includeBrowserURL: Bool = false) -> FocusSnapshot? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.30)
+        ensureAccessibilityEnabled(app: app, pid: pid, bundleID: bundleID)
+
+        let axWindow = element(app, kAXFocusedWindowAttribute) ?? element(app, kAXMainWindowAttribute)
+        var resolvedWindow: FocusedWindow?
+        if let axWindow {
+            let axTitle = (value(axWindow, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let position = value(axWindow, kAXPositionAttribute)
+            let size = value(axWindow, kAXSizeAttribute)
+            var origin = CGPoint.zero, bounds = CGSize.zero
+            if let position, let size, CFGetTypeID(position) == AXValueGetTypeID(),
+               CFGetTypeID(size) == AXValueGetTypeID(),
+               AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+               AXValueGetValue(size as! AXValue, .cgSize, &bounds), bounds.width > 0, bounds.height > 0 {
+                let title = axTitle.isEmpty ? (topVisibleWindow(pid: pid)?.title ?? "") : axTitle
+                resolvedWindow = FocusedWindow(title: title, frame: CGRect(origin: origin, size: bounds))
+            }
+        }
+        if resolvedWindow == nil {
+            resolvedWindow = topVisibleWindow(pid: pid)
+        }
+        guard let frame = resolvedWindow else { return nil }
+
         let field = element(app, kAXFocusedUIElementAttribute)
         let role = field.flatMap { value($0, kAXRoleAttribute) as? String }
         let subrole = field.flatMap { value($0, kAXSubroleAttribute) as? String }
@@ -88,7 +208,43 @@ enum AccessibilityReader {
             ].compactMap { $0 }.filter { !$0.isEmpty }
             if !parts.isEmpty { fieldHint = parts.joined(separator: " ") }
         }
-        return FocusSnapshot(window: frame, element: field, role: role, subrole: subrole, fieldHint: fieldHint)
+
+        var browserURL: String? = nil
+        if includeBrowserURL, let axWindow, isBrowser(bundleID: bundleID), !ContentPolicy.isPrivateTitle(frame.title) {
+            if let raw = readBrowserURL(from: axWindow) {
+                browserURL = cleanBrowserURL(raw)
+            }
+        }
+
+        return FocusSnapshot(window: frame, element: field, role: role, subrole: subrole, fieldHint: fieldHint, browserURL: browserURL)
+    }
+
+    private static func readBrowserURL(from window: AXUIElement) -> String? {
+        if let doc = value(window, kAXDocumentAttribute) as? String, doc.hasPrefix("http") {
+            return doc
+        }
+        var visited = 0
+        return walkForBrowserURL(window, depth: 0, visited: &visited)
+    }
+
+    private static func walkForBrowserURL(_ el: AXUIElement, depth: Int, visited: inout Int) -> String? {
+        guard depth <= 6, visited < 40 else { return nil }
+        visited += 1
+        if let raw = value(el, "AXURL") {
+            if let url = raw as? URL, (url.scheme == "http" || url.scheme == "https") {
+                return url.absoluteString
+            }
+            if let str = raw as? String, str.hasPrefix("http") {
+                return str
+            }
+        }
+        guard let children = value(el, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+        for child in children.prefix(10) {
+            if let hit = walkForBrowserURL(child, depth: depth + 1, visited: &visited) {
+                return hit
+            }
+        }
+        return nil
     }
 
     static func markedTextRange(_ element: AXUIElement) -> CFRange? {
