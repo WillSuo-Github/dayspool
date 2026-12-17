@@ -1193,9 +1193,11 @@ final class DaySpoolModel {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                let retry = Date().addingTimeInterval(5 * 60)
-                try? store.fail(report.period, retry: retry)
-                self?.nextCodexAttempt = retry
+                let now = Date()
+                let reportRetry = now.addingTimeInterval(5 * 60)
+                try? store.fail(report.period, retry: reportRetry)
+                // Back off the failed report by 5 min, but let other queued periods proceed shortly.
+                self?.nextCodexAttempt = now.addingTimeInterval(15)
                 self?.statusMessage = error.localizedDescription
             }
         }

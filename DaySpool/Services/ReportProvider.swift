@@ -329,7 +329,7 @@ enum CLILocator {
 struct ClaudeCLI: ReportSummarizingClient {
     let executable: URL
     var model: String = ""
-    var timeout: Duration = .seconds(180)
+    var timeout: Duration = .seconds(360)
 
     var displayName: String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -396,7 +396,7 @@ struct ClaudeCLI: ReportSummarizingClient {
 struct AgyCLI: ReportSummarizingClient {
     let executable: URL
     var model: String = ""
-    var timeout: Duration = .seconds(180)
+    var timeout: Duration = .seconds(360)
 
     var displayName: String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -472,7 +472,7 @@ struct OpenAICompatibleClient: ReportSummarizingClient {
     let baseURL: URL
     let model: String
     let apiKey: String
-    var timeoutSeconds: TimeInterval = 180
+    var timeoutSeconds: TimeInterval = 360
 
     var displayName: String {
         let host = baseURL.host ?? "OpenAI API"
@@ -552,7 +552,7 @@ struct AnthropicAPIClient: ReportSummarizingClient {
     let baseURL: URL
     let model: String
     let apiKey: String
-    var timeoutSeconds: TimeInterval = 180
+    var timeoutSeconds: TimeInterval = 360
 
     var displayName: String { "Anthropic · \(model)" }
 
@@ -603,7 +603,7 @@ struct GeminiAPIClient: ReportSummarizingClient {
     let baseURL: URL
     let model: String
     let apiKey: String
-    var timeoutSeconds: TimeInterval = 180
+    var timeoutSeconds: TimeInterval = 360
 
     var displayName: String { "Gemini · \(model)" }
 
