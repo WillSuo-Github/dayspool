@@ -515,6 +515,33 @@ final class JournalTests: XCTestCase {
         XCTAssertTrue(CaptureCoordinator.isQuickCorrection(previous: "luni", current: "lumi"))
         XCTAssertFalse(CaptureCoordinator.isQuickCorrection(previous: "需要", current: "好的"))
         XCTAssertFalse(CaptureCoordinator.isQuickCorrection(previous: "可以", current: "提交并推送吧"))
+
+        // Slack unread markers and counters normalize cleanly so sessions & drafts never shatter.
+        let slack = "com.tinyspeck.slackmacgap"
+        XCTAssertEqual(
+            AccessibilityReader.normalizeWindowTitle("! Sarah Du (DM) - TRON - 2 new items - Slack", bundleID: slack),
+            "Sarah Du (DM) - TRON - Slack"
+        )
+        XCTAssertEqual(
+            AccessibilityReader.normalizeWindowTitle("* team-bai - TRON - 1 new item - Slack", bundleID: slack),
+            "team-bai - TRON - Slack"
+        )
+        XCTAssertEqual(
+            AccessibilityReader.normalizeWindowTitle("(3) General - Discord", bundleID: "com.hnc.Discord"),
+            "General - Discord"
+        )
+        // Non-chat apps preserve titles verbatim.
+        XCTAssertEqual(
+            AccessibilityReader.normalizeWindowTitle("* Unsaved Note", bundleID: "com.apple.TextEdit"),
+            "* Unsaved Note"
+        )
+
+        // Terminal scrollback buffers are excluded from AXTextArea edit capture.
+        XCTAssertTrue(AccessibilityReader.suppressesTextAreaEdits(bundleID: "com.googlecode.iterm2"))
+        XCTAssertTrue(AccessibilityReader.suppressesTextAreaEdits(bundleID: "com.apple.Terminal"))
+        XCTAssertTrue(AccessibilityReader.suppressesTextAreaEdits(bundleID: "com.mitchellh.ghostty"))
+        XCTAssertFalse(AccessibilityReader.suppressesTextAreaEdits(bundleID: "com.t3tools.t3code"))
+        XCTAssertFalse(AccessibilityReader.suppressesTextAreaEdits(bundleID: slack))
     }
 
     private var utcCalendar: Calendar {

@@ -167,7 +167,10 @@ final class CaptureCoordinator {
             return
         }
         fixtureStage("window", "matched the fixture window")
-        let rawTitle = focus.flatMap { !$0.isProtected ? $0.window?.title : nil } ?? ""
+        let rawTitle = AccessibilityReader.normalizeWindowTitle(
+            focus.flatMap { !$0.isProtected ? $0.window?.title : nil } ?? "",
+            bundleID: id
+        )
         let activeBrowserURL: String?
         if isBrowser, focus?.isProtected != true {
             if shouldQueryBrowserURL {
@@ -229,11 +232,12 @@ final class CaptureCoordinator {
         }
         // Always observe focus changes on the active app so clicking into an input box
         // captures its initial baseline at 0ms before fast Cmd+V paste or short Enter submit.
-        if options.textEnabled {
+        let allowText = options.textEnabled && !AccessibilityReader.suppressesTextAreaEdits(bundleID: id)
+        if allowText {
             valueObserver.observe(pid: app.processIdentifier, element: focus.canReadText ? focus.element : nil)
         }
         expireSuspendedDraftIfNeeded(now: now)
-        if options.textEnabled && focus.canReadText {
+        if allowText && focus.canReadText {
             sampleText(focus, pid: app.processIdentifier, now: now)
         } else {
             fixtureStage("text", "focused element is not a supported text area")
@@ -284,6 +288,7 @@ final class CaptureCoordinator {
     private func handleFocusElementChanged() {
         guard options.active, options.textEnabled, suspended.isEmpty, !screenLocked,
               let pid = sessionPID, let session, AXIsProcessTrusted(),
+              !AccessibilityReader.suppressesTextAreaEdits(bundleID: session.bundleID),
               let focus = AccessibilityReader.focus(pid: pid, bundleID: session.bundleID) else { return }
         let now = Date()
         if focus.canReadText {

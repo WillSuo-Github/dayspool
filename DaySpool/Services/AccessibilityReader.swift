@@ -73,7 +73,7 @@ struct FocusSnapshot {
 
 enum AccessibilityReader {
     private static let lock = NSLock()
-    private static var enabledAXPIDs: Set<pid_t> = []
+    private static var lastAXEnableAttempt: [pid_t: Date] = [:]
 
     private static let chromiumBrowserBundles: Set<String> = [
         "com.google.chrome", "com.google.chrome.canary", "org.chromium.chromium",
@@ -86,6 +86,22 @@ enum AccessibilityReader {
         "com.apple.safari", "com.apple.safaritechnologypreview", "org.mozilla.firefox", "app.zen-browser.zen"
     ])
 
+    /// Terminal emulators expose their entire scrollback screen buffer as an `AXTextArea`,
+    /// causing stdout/stderr scrolling to be misrecorded as user typing. Capture via OCR instead.
+    private static let terminalBundles: Set<String> = [
+        "com.googlecode.iterm2", "com.apple.terminal", "net.kovidgoyal.kitty",
+        "com.mitchellh.ghostty", "dev.warp.warp-stable", "org.alacritty",
+        "co.zeit.hyper", "com.github.wez.wezterm"
+    ]
+
+    private static let slackUnreadRegex = try! NSRegularExpression(
+        pattern: #"\s+-\s+\d+\s+new\s+items?(?=\s+-\s+Slack$)"#,
+        options: [.caseInsensitive]
+    )
+    private static let leadingUnreadMarkerRegex = try! NSRegularExpression(
+        pattern: #"^(?:[!\*•]\s+|\(\d+\+?\)\s+)"#
+    )
+
     static var permissionName: String {
         if #available(macOS 27.0, *) { return "Device Control and Data Access" }
         return "Accessibility"
@@ -96,23 +112,67 @@ enum AccessibilityReader {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    /// Activates Chromium/Electron accessibility trees once per process so focused text fields
-    /// in Electron apps (T3 Code, Slack, VS Code, Cursor, etc.) and Chrome web pages are readable.
-    static func ensureAccessibilityEnabled(app: AXUIElement, pid: pid_t, bundleID: String?) {
+    static func suppressesTextAreaEdits(bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return terminalBundles.contains(bundleID.lowercased())
+    }
+
+    /// Strips volatile unread badges (e.g. Slack's `! `, `* `, `- 2 new items`) from chat window titles
+    /// so arriving notifications don't shatter activity sessions or split active typing drafts.
+    static func normalizeWindowTitle(_ raw: String, bundleID: String?) -> String {
+        var title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return "" }
+        let bundle = bundleID?.lowercased() ?? ""
+        let isChatApp = bundle == "com.tinyspeck.slackmacgap" ||
+            bundle.contains("discord") ||
+            bundle.contains("telegram") ||
+            bundle.contains("teams") ||
+            bundle.contains("lark") ||
+            bundle.contains("feishu")
+        if isChatApp {
+            let fullRange = NSRange(title.startIndex..<title.endIndex, in: title)
+            title = leadingUnreadMarkerRegex.stringByReplacingMatches(in: title, range: fullRange, withTemplate: "")
+            let afterLeading = NSRange(title.startIndex..<title.endIndex, in: title)
+            title = slackUnreadRegex.stringByReplacingMatches(in: title, range: afterLeading, withTemplate: "")
+            title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return title
+    }
+
+    /// Activates Chromium/Electron accessibility trees so focused text fields in Electron apps
+    /// (T3 Code, Slack, VS Code, Cursor, etc.) and Chrome web pages are readable.
+    /// Retries (rate-limited to once every 5s) when `forceRetry` is true (e.g. `AXFocusedUIElement`
+    /// is still `nil` because Electron's renderer had not mounted on the very first tick).
+    @discardableResult
+    static func ensureAccessibilityEnabled(app: AXUIElement, pid: pid_t, bundleID: String?, forceRetry: Bool = false) -> Bool {
+        let now = Date()
         lock.lock()
-        let alreadyEnabled = enabledAXPIDs.contains(pid)
-        if !alreadyEnabled {
-            if enabledAXPIDs.count > 256 { enabledAXPIDs.removeAll() }
-            enabledAXPIDs.insert(pid)
+        let lastAttempt = lastAXEnableAttempt[pid]
+        let shouldAttempt: Bool
+        if let lastAttempt {
+            shouldAttempt = forceRetry && now.timeIntervalSince(lastAttempt) >= 5.0
+        } else {
+            shouldAttempt = true
+        }
+        if shouldAttempt {
+            if lastAXEnableAttempt.count > 256 { lastAXEnableAttempt.removeAll() }
+            lastAXEnableAttempt[pid] = now
         }
         lock.unlock()
-        guard !alreadyEnabled else { return }
+        guard shouldAttempt else { return false }
 
-        // Electron/Chromium apps expose AXManualAccessibility = false until enabled.
-        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        if let bundle = bundleID?.lowercased(), chromiumBrowserBundles.contains(bundle) {
+        // Detect Electron/Chromium apps dynamically: they expose `AXManualAccessibility`.
+        // Newer Electron/Chromium builds require BOTH `AXManualAccessibility` AND `AXEnhancedUserInterface`
+        // before WebContents populates `kAXFocusedUIElementAttribute`.
+        var probe: CFTypeRef?
+        let hasManualAX = AXUIElementCopyAttributeValue(app, "AXManualAccessibility" as CFString, &probe) == .success
+        let isChromiumBrowser = bundleID.map { chromiumBrowserBundles.contains($0.lowercased()) } ?? false
+        if hasManualAX || isChromiumBrowser {
+            _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
             _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            return true
         }
+        return false
     }
 
     static func isBrowser(bundleID: String?) -> Bool {
@@ -195,7 +255,13 @@ enum AccessibilityReader {
         }
         guard let frame = resolvedWindow else { return nil }
 
-        let field = element(app, kAXFocusedUIElementAttribute)
+        var field = element(app, kAXFocusedUIElementAttribute)
+        if field == nil {
+            // Electron/Chromium can drop or ignore AX activation during startup/reload; retry lazily.
+            if ensureAccessibilityEnabled(app: app, pid: pid, bundleID: bundleID, forceRetry: true) {
+                field = element(app, kAXFocusedUIElementAttribute)
+            }
+        }
         let role = field.flatMap { value($0, kAXRoleAttribute) as? String }
         let subrole = field.flatMap { value($0, kAXSubroleAttribute) as? String }
         var fieldHint: String? = nil
