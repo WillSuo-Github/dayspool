@@ -428,9 +428,24 @@ struct ReportsView: View {
                         }
                     } else {
                         ForEach(ReportContent.Status.allCases, id: \.self) { status in
-                            let matching = content.items.filter { $0.status == status }
+                            let matching = content.items.filter { $0.status == status && $0.scope.isPersonalWork }
                             if !matching.isEmpty {
                                 statusGroup(status, items: matching)
+                            }
+                        }
+
+                        let background = content.items.filter { !$0.scope.isPersonalWork }
+                        if !background.isEmpty {
+                            SurfaceCard(padding: 18) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Label("Background observed", systemImage: "eye")
+                                        .font(.headline)
+                                    ForEach(Array(background.enumerated()), id: \.offset) { _, item in
+                                        Text("• \(item.project) · \(item.update)")
+                                            .font(.callout)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                         }
                     }

@@ -185,13 +185,14 @@ enum ReportPromptBuilder {
         let item: [String: Any] = [
             "type": "object",
             "additionalProperties": false,
-            "required": ["project", "update", "details", "timeHint", "status", "evidenceIDs"],
+            "required": ["project", "update", "details", "timeHint", "status", "scope", "evidenceIDs"],
             "properties": [
                 "project": ["type": "string"],
                 "update": ["type": "string"],
                 "details": ["type": "array", "items": ["type": "string"]],
                 "timeHint": ["type": "string"],
                 "status": ["type": "string", "enum": ReportContent.Status.allCases.map(\.rawValue)],
+                "scope": ["type": "string", "enum": ReportContent.Scope.allCases.map(\.rawValue)],
                 "evidenceIDs": ["type": "array", "items": ["type": "string"]]
             ]
         ]
@@ -248,12 +249,16 @@ enum ReportPromptBuilder {
             - Pay close attention to timestamps across the period: LATER evidence supersedes earlier status. If a task was waiting or in progress earlier (e.g. 11:00) and later evidence (e.g. afternoon Slack confirmation like "都完事了", merged PR, or completion output) shows it finished or was handed off, mark it `completed` and report the final outcome rather than repeating an outdated morning blocker.
             - Opening an app, file, or issue shows observation (`observed`); it does not prove completion.
             - A file change can come from a background process. Never infer user authorship or completion from a file change alone.
+            - Every item MUST include `scope`. Use `owned` only for work directly executed by the user. Use `directed` for an explicit decision, assignment, approval, or handoff by the user. Use `participated` for a discussion where the user clearly contributed. Use `observed` for other people's work that the user only viewed or followed. Use `background` for context and `unknown` when ownership cannot be established.
+            - A project, ticket, Slack message, or code change appearing on screen is not the user's work. Never turn team progress, customer reports, or another person's fix into a personal accomplishment.
+            - `headline`, `overview`, and `nextSteps` must describe only `owned`, `directed`, or `participated` work. Put `observed`, `background`, and `unknown` items in the report only as background context.
+            - Verbs such as “查看、了解、跟进、浏览、关注、看到” imply `observed` or `background`, not `owned`.
             - Mark `completed` when evidence shows clear completion, merge, deployment, handoff, or user confirmation.
             - Never reproduce secret values, tokens, or long raw quotations.
             - Copy `evidenceIDs` EXACTLY from the input records that support each item (at least 1 valid ID per item).
             - If nothing is supported, return empty `items`, empty `nextSteps`, and empty `headline`/`overview`.
             - Return ONLY a single valid JSON object matching:
-              {"headline": string, "overview": string, "items": [{"project": string, "update": string, "details": [string], "timeHint": string, "status": "completed"|"inProgress"|"blocked"|"next"|"observed", "evidenceIDs": [string]}], "nextSteps": [string]}
+              {"headline": string, "overview": string, "items": [{"project": string, "update": string, "details": [string], "timeHint": string, "status": "completed"|"inProgress"|"blocked"|"next"|"observed", "scope": "owned"|"directed"|"participated"|"observed"|"background"|"unknown", "evidenceIDs": [string]}], "nextSteps": [string]}
 
             \(contextBlock)Evidence (JSON):
             \(encoded)
@@ -329,7 +334,7 @@ enum CLILocator {
 struct ClaudeCLI: ReportSummarizingClient {
     let executable: URL
     var model: String = ""
-    var timeout: Duration = .seconds(360)
+    var timeout: Duration = .seconds(900)
 
     var displayName: String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -396,7 +401,7 @@ struct ClaudeCLI: ReportSummarizingClient {
 struct AgyCLI: ReportSummarizingClient {
     let executable: URL
     var model: String = ""
-    var timeout: Duration = .seconds(360)
+    var timeout: Duration = .seconds(900)
 
     var displayName: String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -472,7 +477,7 @@ struct OpenAICompatibleClient: ReportSummarizingClient {
     let baseURL: URL
     let model: String
     let apiKey: String
-    var timeoutSeconds: TimeInterval = 360
+    var timeoutSeconds: TimeInterval = 900
 
     var displayName: String {
         let host = baseURL.host ?? "OpenAI API"
@@ -552,7 +557,7 @@ struct AnthropicAPIClient: ReportSummarizingClient {
     let baseURL: URL
     let model: String
     let apiKey: String
-    var timeoutSeconds: TimeInterval = 360
+    var timeoutSeconds: TimeInterval = 900
 
     var displayName: String { "Anthropic · \(model)" }
 
@@ -603,7 +608,7 @@ struct GeminiAPIClient: ReportSummarizingClient {
     let baseURL: URL
     let model: String
     let apiKey: String
-    var timeoutSeconds: TimeInterval = 360
+    var timeoutSeconds: TimeInterval = 900
 
     var displayName: String { "Gemini · \(model)" }
 

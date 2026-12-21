@@ -82,22 +82,43 @@ struct StoredReport: Identifiable {
 }
 
 struct ReportContent: Codable, Equatable, Sendable {
+    enum Scope: String, Codable, CaseIterable, Sendable {
+        case owned, directed, participated, observed, background, unknown
+        var title: String {
+            switch self { case .owned: "My work"; case .directed: "Directed / decided"; case .participated: "Participated"; case .observed: "Observed"; case .background: "Background"; case .unknown: "Unclear ownership" }
+        }
+        var isPersonalWork: Bool { self == .owned || self == .directed || self == .participated }
+    }
+
     struct Item: Codable, Equatable, Sendable {
         let project: String
         let update: String
         let details: [String]?
         let timeHint: String?
         let status: Status
+        let scope: Scope
         let evidenceIDs: [String]
 
-        init(project: String, update: String, status: Status, evidenceIDs: [String],
+        init(project: String, update: String, status: Status, evidenceIDs: [String], scope: Scope = .unknown,
              details: [String]? = nil, timeHint: String? = nil) {
             self.project = project
             self.update = update
             self.details = details
             self.timeHint = timeHint
             self.status = status
+            self.scope = scope
             self.evidenceIDs = evidenceIDs
+        }
+        private enum CodingKeys: String, CodingKey { case project, update, details, timeHint, status, scope, evidenceIDs }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            project = try c.decode(String.self, forKey: .project)
+            update = try c.decode(String.self, forKey: .update)
+            details = try c.decodeIfPresent([String].self, forKey: .details)
+            timeHint = try c.decodeIfPresent(String.self, forKey: .timeHint)
+            status = try c.decode(Status.self, forKey: .status)
+            scope = try c.decodeIfPresent(Scope.self, forKey: .scope) ?? .unknown
+            evidenceIDs = try c.decode([String].self, forKey: .evidenceIDs)
         }
     }
 
@@ -199,7 +220,7 @@ struct ReportContent: Codable, Equatable, Sendable {
             parts.append("## Overview\n\n\(overview)")
         }
         for status in Status.allCases {
-            let matching = items.filter { $0.status == status }
+            let matching = items.filter { $0.status == status && $0.scope.isPersonalWork }
             if !matching.isEmpty {
                 let blocks = matching.map { item -> String in
                     let hint = item.timeHint.flatMap { $0.isEmpty ? nil : " _(\($0))_" } ?? ""
@@ -213,6 +234,10 @@ struct ReportContent: Codable, Equatable, Sendable {
                 }
                 parts.append("## \(status.title)\n\n" + blocks.joined(separator: "\n\n"))
             }
+        }
+        let background = items.filter { !$0.scope.isPersonalWork }
+        if !background.isEmpty {
+            parts.append("## Background observed\n\n" + background.map { "- **\($0.project)** · \($0.update)" }.joined(separator: "\n"))
         }
         if let nextSteps, !nextSteps.isEmpty {
             parts.append("## Next Steps & Follow-ups\n\n" + nextSteps.map { "- [ ] \($0)" }.joined(separator: "\n"))

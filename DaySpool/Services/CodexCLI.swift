@@ -4,7 +4,7 @@ import Foundation
 struct CodexCLI: ReportSummarizingClient {
     let executable: URL
     var model: String = ""
-    var timeout: Duration = .seconds(360)
+    var timeout: Duration = .seconds(900)
 
     var displayName: String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -45,7 +45,7 @@ struct ReportGenerator {
                 }
                 var entries: [ReportInput] = []
                 for item in content.items {
-                    var line = "[\(child.period.label)] \(item.status.rawValue) · \(item.project): \(item.update)"
+                    var line = "[\(child.period.label)] \(item.scope.rawValue) · \(item.status.rawValue) · \(item.project): \(item.update)"
                     if let details = item.details, !details.isEmpty {
                         line += "\n  - " + details.prefix(6).joined(separator: "\n  - ")
                     }
@@ -260,17 +260,21 @@ struct ReportGenerator {
                   !item.project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !item.update.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             var seen: Set<String> = []
-            let cleanDetails = (item.details ?? [])
+            let cleanDetails: [String] = (item.details ?? [])
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
                 .prefix(8)
                 .map { String($0.prefix(320)) }
             let cleanHint = item.timeHint?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .init(
-                project: String(item.project.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120)),
-                update: String(item.update.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1_200)),
+            let cleanProject = String(item.project.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            let cleanUpdate = String(item.update.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1_200))
+            let cleanEvidence = Array(ids.filter { seen.insert($0).inserted }.prefix(10))
+            return ReportContent.Item(
+                project: cleanProject,
+                update: cleanUpdate,
                 status: item.status,
-                evidenceIDs: Array(ids.filter { seen.insert($0).inserted }.prefix(10)),
+                evidenceIDs: cleanEvidence,
+                scope: item.scope,
                 details: cleanDetails.isEmpty ? nil : Array(cleanDetails),
                 timeHint: (cleanHint?.isEmpty == false) ? String(cleanHint!.prefix(60)) : nil
             )
