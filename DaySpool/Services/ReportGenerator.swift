@@ -45,7 +45,7 @@ struct ReportGenerator {
                 }
                 var entries: [ReportInput] = []
                 for item in content.items {
-                    var line = "[\(child.period.label)] \(item.scope.rawValue) · \(item.status.rawValue) · \(item.project): \(item.update)"
+                    var line = "[\(child.period.label)] actor=\(item.actor.rawValue) responsibility=\(item.responsibility.rawValue) · \(item.project): \(item.update)"
                     if let details = item.details, !details.isEmpty {
                         line += "\n  - " + details.prefix(6).joined(separator: "\n  - ")
                     }
@@ -275,6 +275,8 @@ struct ReportGenerator {
                 status: item.status,
                 evidenceIDs: cleanEvidence,
                 scope: item.scope,
+                actor: item.actor,
+                responsibility: item.responsibility,
                 details: cleanDetails.isEmpty ? nil : Array(cleanDetails),
                 timeHint: (cleanHint?.isEmpty == false) ? String(cleanHint!.prefix(60)) : nil
             )

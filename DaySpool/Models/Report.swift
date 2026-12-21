@@ -82,6 +82,18 @@ struct StoredReport: Identifiable {
 }
 
 struct ReportContent: Codable, Equatable, Sendable {
+    enum Actor: String, Codable, CaseIterable, Sendable {
+        case user, agent, teammate, system, unknown
+    }
+
+    enum Responsibility: String, Codable, CaseIterable, Sendable {
+        case personalDirect, personalDelegated, personalDecision, teamWork, observed, background, unknown
+        var title: String {
+            switch self { case .personalDirect: "My direct work"; case .personalDelegated: "My delegated work"; case .personalDecision: "My decision"; case .teamWork: "Team work"; case .observed: "Observed"; case .background: "Background"; case .unknown: "Unclear responsibility" }
+        }
+        var isPersonalWork: Bool { self == .personalDirect || self == .personalDelegated || self == .personalDecision }
+    }
+
     enum Scope: String, Codable, CaseIterable, Sendable {
         case owned, directed, participated, observed, background, unknown
         var title: String {
@@ -97,9 +109,12 @@ struct ReportContent: Codable, Equatable, Sendable {
         let timeHint: String?
         let status: Status
         let scope: Scope
+        let actor: Actor
+        let responsibility: Responsibility
         let evidenceIDs: [String]
 
         init(project: String, update: String, status: Status, evidenceIDs: [String], scope: Scope = .unknown,
+             actor: Actor = .unknown, responsibility: Responsibility = .unknown,
              details: [String]? = nil, timeHint: String? = nil) {
             self.project = project
             self.update = update
@@ -107,9 +122,11 @@ struct ReportContent: Codable, Equatable, Sendable {
             self.timeHint = timeHint
             self.status = status
             self.scope = scope
+            self.actor = actor
+            self.responsibility = responsibility
             self.evidenceIDs = evidenceIDs
         }
-        private enum CodingKeys: String, CodingKey { case project, update, details, timeHint, status, scope, evidenceIDs }
+        private enum CodingKeys: String, CodingKey { case project, update, details, timeHint, status, scope, actor, responsibility, evidenceIDs }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             project = try c.decode(String.self, forKey: .project)
@@ -118,6 +135,12 @@ struct ReportContent: Codable, Equatable, Sendable {
             timeHint = try c.decodeIfPresent(String.self, forKey: .timeHint)
             status = try c.decode(Status.self, forKey: .status)
             scope = try c.decodeIfPresent(Scope.self, forKey: .scope) ?? .unknown
+            actor = try c.decodeIfPresent(Actor.self, forKey: .actor) ?? .unknown
+            if let value = try c.decodeIfPresent(Responsibility.self, forKey: .responsibility) {
+                responsibility = value
+            } else {
+                switch scope { case .owned: responsibility = .personalDirect; case .directed: responsibility = .personalDecision; case .participated: responsibility = .teamWork; case .observed: responsibility = .observed; case .background: responsibility = .background; case .unknown: responsibility = .unknown }
+            }
             evidenceIDs = try c.decode([String].self, forKey: .evidenceIDs)
         }
     }
@@ -220,7 +243,7 @@ struct ReportContent: Codable, Equatable, Sendable {
             parts.append("## Overview\n\n\(overview)")
         }
         for status in Status.allCases {
-            let matching = items.filter { $0.status == status && $0.scope.isPersonalWork }
+            let matching = items.filter { $0.status == status && $0.responsibility.isPersonalWork }
             if !matching.isEmpty {
                 let blocks = matching.map { item -> String in
                     let hint = item.timeHint.flatMap { $0.isEmpty ? nil : " _(\($0))_" } ?? ""
@@ -235,7 +258,7 @@ struct ReportContent: Codable, Equatable, Sendable {
                 parts.append("## \(status.title)\n\n" + blocks.joined(separator: "\n\n"))
             }
         }
-        let background = items.filter { !$0.scope.isPersonalWork }
+        let background = items.filter { !$0.responsibility.isPersonalWork }
         if !background.isEmpty {
             parts.append("## Background observed\n\n" + background.map { "- **\($0.project)** · \($0.update)" }.joined(separator: "\n"))
         }

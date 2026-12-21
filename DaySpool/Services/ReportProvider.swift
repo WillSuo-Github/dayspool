@@ -185,7 +185,7 @@ enum ReportPromptBuilder {
         let item: [String: Any] = [
             "type": "object",
             "additionalProperties": false,
-            "required": ["project", "update", "details", "timeHint", "status", "scope", "evidenceIDs"],
+            "required": ["project", "update", "details", "timeHint", "status", "scope", "actor", "responsibility", "evidenceIDs"],
             "properties": [
                 "project": ["type": "string"],
                 "update": ["type": "string"],
@@ -193,6 +193,8 @@ enum ReportPromptBuilder {
                 "timeHint": ["type": "string"],
                 "status": ["type": "string", "enum": ReportContent.Status.allCases.map(\.rawValue)],
                 "scope": ["type": "string", "enum": ReportContent.Scope.allCases.map(\.rawValue)],
+                "actor": ["type": "string", "enum": ReportContent.Actor.allCases.map(\.rawValue)],
+                "responsibility": ["type": "string", "enum": ReportContent.Responsibility.allCases.map(\.rawValue)],
                 "evidenceIDs": ["type": "array", "items": ["type": "string"]]
             ]
         ]
@@ -250,6 +252,9 @@ enum ReportPromptBuilder {
             - Opening an app, file, or issue shows observation (`observed`); it does not prove completion.
             - A file change can come from a background process. Never infer user authorship or completion from a file change alone.
             - Every item MUST include `scope`. Use `owned` only for work directly executed by the user. Use `directed` for an explicit decision, assignment, approval, or handoff by the user. Use `participated` for a discussion where the user clearly contributed. Use `observed` for other people's work that the user only viewed or followed. Use `background` for context and `unknown` when ownership cannot be established.
+            - Every item MUST also include `actor` and `responsibility`. `actor=user` means the user directly executed it. `actor=agent` means an Agent executed it. `actor=teammate` means a colleague or team executed it. `actor=system` means an automated system executed it.
+            - `responsibility=personalDelegated` is part of the user's work when the evidence shows the user explicitly assigned or approved an Agent to do it. Describe it as delegated or commissioned work, never as if the user personally executed it. `personalDirect` is direct execution. `personalDecision` is a decision or approval owned by the user. `teamWork`, `observed`, `background`, and `unknown` are excluded from the user's work.
+            - Do not infer `personalDelegated` merely because a user viewed an Agent conversation. There must be an explicit assignment, approval, or handoff by the user.
             - A project, ticket, Slack message, or code change appearing on screen is not the user's work. Never turn team progress, customer reports, or another person's fix into a personal accomplishment.
             - `headline`, `overview`, and `nextSteps` must describe only `owned`, `directed`, or `participated` work. Put `observed`, `background`, and `unknown` items in the report only as background context.
             - Verbs such as “查看、了解、跟进、浏览、关注、看到” imply `observed` or `background`, not `owned`.
@@ -258,7 +263,7 @@ enum ReportPromptBuilder {
             - Copy `evidenceIDs` EXACTLY from the input records that support each item (at least 1 valid ID per item).
             - If nothing is supported, return empty `items`, empty `nextSteps`, and empty `headline`/`overview`.
             - Return ONLY a single valid JSON object matching:
-              {"headline": string, "overview": string, "items": [{"project": string, "update": string, "details": [string], "timeHint": string, "status": "completed"|"inProgress"|"blocked"|"next"|"observed", "scope": "owned"|"directed"|"participated"|"observed"|"background"|"unknown", "evidenceIDs": [string]}], "nextSteps": [string]}
+              {"headline": string, "overview": string, "items": [{"project": string, "update": string, "details": [string], "timeHint": string, "status": "completed"|"inProgress"|"blocked"|"next"|"observed", "scope": "owned"|"directed"|"participated"|"observed"|"background"|"unknown", "actor": "user"|"agent"|"teammate"|"system"|"unknown", "responsibility": "personalDirect"|"personalDelegated"|"personalDecision"|"teamWork"|"observed"|"background"|"unknown", "evidenceIDs": [string]}], "nextSteps": [string]}
 
             \(contextBlock)Evidence (JSON):
             \(encoded)
