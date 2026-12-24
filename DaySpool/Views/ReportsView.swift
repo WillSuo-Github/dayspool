@@ -10,6 +10,8 @@ struct ReportsView: View {
     @State private var fileName = "DaySpool"
     @State private var exportError: String?
     @State private var evidence: JournalEvent?
+    @State private var categoryFilter: ReportCategoryFilter = .all
+    @State private var selectedTagFilterID: String? = nil
 
     private var reports: [StoredReport] {
         model.reportList.filter { $0.period.kind == kind }
@@ -308,6 +310,38 @@ struct ReportsView: View {
     @ViewBuilder
     private func reportDetail(_ report: StoredReport) -> some View {
         if let content = report.content {
+            let rules = model.projectCategoryRules
+            let auditConfig = model.timeAuditConfig
+            let workCount = content.items.filter { $0.effectiveCategory(using: rules, auditConfig: auditConfig) == .work }.count
+            let personalCount = content.items.filter { $0.effectiveCategory(using: rules, auditConfig: auditConfig) == .personal }.count
+            let presentTagCounts: [(tag: ActivityTag, count: Int)] = auditConfig.sortedTags.compactMap { tag in
+                let count = content.items.filter { $0.effectiveTag(using: auditConfig, legacyRules: rules)?.id == tag.id }.count
+                return count > 0 ? (tag, count) : nil
+            }
+            let showCategoryBar = workCount > 0 || personalCount > 0 || !presentTagCounts.isEmpty || !rules.isEmpty
+            let activeTagFilter = selectedTagFilterID.flatMap { id in presentTagCounts.first(where: { $0.tag.id == id })?.tag }
+            let activeFilter = (showCategoryBar && activeTagFilter == nil) ? categoryFilter : .all
+            let visibleItems = content.items.filter { item in
+                if let activeTagFilter {
+                    return item.effectiveTag(using: auditConfig, legacyRules: rules)?.id == activeTagFilter.id
+                }
+                return activeFilter.matches(item.effectiveCategory(using: rules, auditConfig: auditConfig))
+            }
+            let exportMarkdown = content.markdown(
+                for: report.period,
+                filter: activeFilter,
+                categoryRules: rules,
+                auditConfig: auditConfig,
+                tagFilterID: activeTagFilter?.id
+            )
+            let copyLabel: String = if let activeTagFilter {
+                "Copy \(activeTagFilter.name)"
+            } else if activeFilter != .all {
+                "Copy \(activeFilter.title)"
+            } else {
+                "Copy Markdown"
+            }
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     // Header + Executive Summary Card
@@ -357,10 +391,14 @@ struct ReportsView: View {
                                 }
                                 Spacer()
                                 HStack(spacing: 8) {
-                                    CopyButton(text: content.markdown(for: report.period), label: "Copy Markdown")
+                                    CopyButton(
+                                        text: exportMarkdown,
+                                        label: copyLabel
+                                    )
                                     Button {
-                                        document = MarkdownDocument(text: content.markdown(for: report.period))
-                                        fileName = "DaySpool-\(report.period.kind.rawValue)-\(Int(report.period.start.timeIntervalSince1970))"
+                                        document = MarkdownDocument(text: exportMarkdown)
+                                        let suffix = activeTagFilter.map { "-\($0.id)" } ?? (activeFilter == .all ? "" : "-\(activeFilter.rawValue)")
+                                        fileName = "DaySpool-\(report.period.kind.rawValue)\(suffix)-\(Int(report.period.start.timeIntervalSince1970))"
                                         showingExport = true
                                     } label: {
                                         Label("Export…", systemImage: "square.and.arrow.up")
@@ -414,13 +452,26 @@ struct ReportsView: View {
                         budgetTruncationBanner(stats)
                     }
 
-                    if content.items.isEmpty && (content.overview ?? "").isEmpty {
+                    if showCategoryBar {
+                        categoryFilterBar(
+                            total: content.items.count,
+                            work: workCount,
+                            personal: personalCount,
+                            tagCounts: presentTagCounts
+                        )
+                    }
+
+                    if visibleItems.isEmpty && (activeTagFilter != nil || activeFilter != .all || (content.overview ?? "").isEmpty) {
                         SurfaceCard(padding: 28) {
                             VStack(spacing: 8) {
                                 Image(systemName: "text.badge.checkmark")
                                     .font(.title)
                                     .foregroundStyle(.secondary)
-                                Text("No supported updates for this period.")
+                                Text(activeTagFilter != nil
+                                    ? "No \(activeTagFilter!.name) items in this report."
+                                    : (activeFilter == .all
+                                        ? "No supported updates for this period."
+                                        : "No \(activeFilter.title.lowercased()) items in this report."))
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
@@ -428,29 +479,19 @@ struct ReportsView: View {
                         }
                     } else {
                         ForEach(ReportContent.Status.allCases, id: \.self) { status in
-                            let matching = content.items.filter { $0.status == status && $0.responsibility.isPersonalWork }
+                            let matching = visibleItems.filter { $0.status == status && $0.responsibility.isPersonalWork }
                             if !matching.isEmpty {
-                                statusGroup(status, items: matching)
+                                statusGroup(status, items: matching, rules: rules, auditConfig: auditConfig, showCategoryPill: activeTagFilter == nil)
                             }
                         }
 
-                        let background = content.items.filter { !$0.responsibility.isPersonalWork }
+                        let background = visibleItems.filter { !$0.responsibility.isPersonalWork }
                         if !background.isEmpty {
-                            SurfaceCard(padding: 18) {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Label("Background observed", systemImage: "eye")
-                                        .font(.headline)
-                                    ForEach(Array(background.enumerated()), id: \.offset) { _, item in
-                                        Text("• \(item.project) · \(item.update)")
-                                            .font(.callout)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
+                            backgroundGroup(items: background, rules: rules, auditConfig: auditConfig, showCategoryPill: activeTagFilter == nil)
                         }
                     }
 
-                    if let nextSteps = content.nextSteps, !nextSteps.isEmpty {
+                    if activeTagFilter == nil && activeFilter == .all, let nextSteps = content.nextSteps, !nextSteps.isEmpty {
                         SurfaceCard(padding: 18) {
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack(spacing: 6) {
@@ -489,7 +530,7 @@ struct ReportsView: View {
                         .controlSize(.large)
                     Text("Generating \(report.period.label)…")
                         .font(.headline)
-                    Text("\(model.activeProviderLabel) is synthesizing your local timeline. This usually takes 10–30 seconds.")
+                    Text("\(model.activeProviderLabel) is synthesizing your local timeline. This may take 30 seconds to a few minutes for full-day summaries.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -569,6 +610,44 @@ struct ReportsView: View {
                 Spacer()
             }
 
+            if let tags = snap.tagBreakdown, !tags.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    GeometryReader { geo in
+                        HStack(spacing: 2) {
+                            ForEach(tags) { slice in
+                                let frac = max(0.015, slice.seconds / max(1, snap.activeSeconds))
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(slice.color.gradient)
+                                    .frame(width: max(5, (geo.size.width - CGFloat(max(0, tags.count - 1) * 2)) * frac))
+                                    .help("\(slice.tagName): \(DurationFormatter.compact(slice.seconds))")
+                            }
+                        }
+                    }
+                    .frame(height: 7)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(tags.prefix(8)) { slice in
+                                let pct = snap.activeSeconds > 0 ? Int((slice.seconds / snap.activeSeconds * 100).rounded()) : 0
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(slice.color)
+                                        .frame(width: 7, height: 7)
+                                    Text(slice.tagName)
+                                        .font(.caption.weight(.medium))
+                                    Text("\(DurationFormatter.compact(slice.seconds)) · \(pct)%")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(slice.color.opacity(0.09), in: Capsule())
+                            }
+                        }
+                    }
+                }
+            }
+
             if !snap.topApps.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -592,7 +671,99 @@ struct ReportsView: View {
         }
     }
 
-    private func statusGroup(_ status: ReportContent.Status, items: [ReportContent.Item]) -> some View {
+    private func categoryFilterBar(total: Int, work: Int, personal: Int, tagCounts: [(tag: ActivityTag, count: Int)]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(ReportCategoryFilter.allCases) { option in
+                    let count: Int = switch option {
+                    case .all: total
+                    case .work: work
+                    case .personal: personal
+                    }
+                    let isSelected = selectedTagFilterID == nil && categoryFilter == option
+                    Button {
+                        selectedTagFilterID = nil
+                        categoryFilter = option
+                    } label: {
+                        HStack(spacing: 5) {
+                            if option == .work {
+                                Image(systemName: ReportContent.Category.work.icon)
+                                    .font(.caption2)
+                            } else if option == .personal {
+                                Image(systemName: ReportContent.Category.personal.icon)
+                                    .font(.caption2)
+                            }
+                            Text(option.title)
+                                .font(.callout.weight(isSelected ? .semibold : .medium))
+                            Text("\(count)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07),
+                                    in: Capsule()
+                                )
+                        }
+                        .foregroundStyle(isSelected ? .white : .primary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(
+                            isSelected ? Color.accentColor : Color(nsColor: .controlBackgroundColor),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isSelected ? Color.clear : Color.primary.opacity(0.1), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !tagCounts.isEmpty {
+                    Divider().frame(height: 16)
+                    ForEach(tagCounts, id: \.tag.id) { entry in
+                        let isSelected = selectedTagFilterID == entry.tag.id
+                        Button {
+                            selectedTagFilterID = isSelected ? nil : entry.tag.id
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(isSelected ? Color.white : entry.tag.color)
+                                    .frame(width: 7, height: 7)
+                                Text(entry.tag.name)
+                                    .font(.callout.weight(isSelected ? .semibold : .medium))
+                                Text("\(entry.count)")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07),
+                                        in: Capsule()
+                                    )
+                            }
+                            .foregroundStyle(isSelected ? .white : .primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                isSelected ? entry.tag.color : Color(nsColor: .controlBackgroundColor),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isSelected ? Color.clear : entry.tag.color.opacity(0.3), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private func statusGroup(_ status: ReportContent.Status, items: [ReportContent.Item],
+                             rules: ProjectCategoryRules, auditConfig: TimeAuditConfig, showCategoryPill: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: status.icon)
@@ -609,58 +780,119 @@ struct ReportsView: View {
             .padding(.top, 4)
 
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                SurfaceCard(padding: 16, cornerRadius: 12) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(verbatim: item.project)
-                                .font(.headline)
-                            if let hint = item.timeHint, !hint.isEmpty {
-                                Text(verbatim: hint)
-                                    .font(.caption.monospacedDigit())
+                reportItemCard(item, accentTint: status.tint, showStatusPill: true,
+                               rules: rules, auditConfig: auditConfig, showCategoryPill: showCategoryPill)
+            }
+        }
+    }
+
+    private func backgroundGroup(items: [ReportContent.Item], rules: ProjectCategoryRules,
+                                 auditConfig: TimeAuditConfig, showCategoryPill: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "eye")
+                    .foregroundStyle(.secondary)
+                Text("Background & Observed")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text("\(items.count)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+            .padding(.top, 4)
+
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                reportItemCard(item, accentTint: .secondary, showStatusPill: false,
+                               rules: rules, auditConfig: auditConfig, showCategoryPill: showCategoryPill)
+            }
+        }
+    }
+
+    private func reportItemCard(_ item: ReportContent.Item, accentTint: Color, showStatusPill: Bool,
+                                rules: ProjectCategoryRules, auditConfig: TimeAuditConfig, showCategoryPill: Bool) -> some View {
+        let matchedTag = item.effectiveTag(using: auditConfig, legacyRules: rules)
+        let effectiveCategory = item.effectiveCategory(using: rules, auditConfig: auditConfig)
+        return SurfaceCard(padding: 16, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: item.project)
+                        .font(.headline)
+                        .foregroundStyle(item.responsibility.isPersonalWork ? .primary : .secondary)
+                    Spacer(minLength: 8)
+                    if showStatusPill {
+                        StatusPill(text: item.status.title, icon: item.status.icon, tint: item.status.tint)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    StatusPill(
+                        text: item.attributionLabel,
+                        icon: item.responsibility.icon,
+                        tint: item.responsibility.tint
+                    )
+                    if showCategoryPill {
+                        if let tag = matchedTag {
+                            StatusPill(
+                                text: tag.name,
+                                icon: tag.icon,
+                                tint: tag.color
+                            )
+                        } else if effectiveCategory != .other {
+                            StatusPill(
+                                text: effectiveCategory.title,
+                                icon: effectiveCategory.icon,
+                                tint: effectiveCategory.tint
+                            )
+                        }
+                    }
+                    if let hint = item.timeHint, !hint.isEmpty {
+                        Text(verbatim: hint)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.055), in: Capsule())
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                Text(verbatim: item.update)
+                    .font(.body)
+                    .foregroundStyle(item.responsibility.isPersonalWork ? .primary : .secondary)
+                    .lineSpacing(3.5)
+                    .textSelection(.enabled)
+
+                if let details = item.details, !details.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(details.enumerated()), id: \.offset) { _, bullet in
+                            HStack(alignment: .top, spacing: 8) {
+                                Circle()
+                                    .fill(accentTint.opacity(0.75))
+                                    .frame(width: 5, height: 5)
+                                    .padding(.top, 6)
+                                Text(verbatim: bullet)
+                                    .font(.callout)
                                     .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Color.primary.opacity(0.055), in: Capsule())
-                            }
-                            Spacer()
-                            StatusPill(text: status.title, icon: status.icon, tint: status.tint)
-                        }
-
-                        Text(verbatim: item.update)
-                            .font(.body)
-                            .lineSpacing(3.5)
-                            .textSelection(.enabled)
-
-                        if let details = item.details, !details.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(Array(details.enumerated()), id: \.offset) { _, bullet in
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Circle()
-                                            .fill(status.tint.opacity(0.75))
-                                            .frame(width: 5, height: 5)
-                                            .padding(.top, 6)
-                                        Text(verbatim: bullet)
-                                            .font(.callout)
-                                            .foregroundStyle(.secondary)
-                                            .lineSpacing(2.5)
-                                            .textSelection(.enabled)
-                                    }
-                                }
-                            }
-                            .padding(.top, 2)
-                        }
-
-                        let sources = model.evidence(item.evidenceIDs)
-                        if !sources.isEmpty {
-                            Divider()
-                            FlowEvidenceChips(sources: sources) { selectedSource in
-                                evidence = selectedSource
+                                    .lineSpacing(2.5)
+                                    .textSelection(.enabled)
                             }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 2)
+                }
+
+                let sources = model.evidence(item.evidenceIDs)
+                if !sources.isEmpty {
+                    Divider()
+                    FlowEvidenceChips(sources: sources) { selectedSource in
+                        evidence = selectedSource
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

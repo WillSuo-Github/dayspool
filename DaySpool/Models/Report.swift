@@ -81,25 +81,137 @@ struct StoredReport: Identifiable {
     var id: String { period.id }
 }
 
+struct ProjectCategoryRules: Equatable, Sendable {
+    var workKeywords: [String]
+    var personalKeywords: [String]
+
+    static let empty = ProjectCategoryRules(workKeywords: [], personalKeywords: [])
+
+    var isEmpty: Bool { workKeywords.isEmpty && personalKeywords.isEmpty }
+
+    static func parse(_ raw: String) -> [String] {
+        raw.components(separatedBy: CharacterSet(charactersIn: ",，\n;；"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func format(_ keywords: [String]) -> String {
+        keywords.joined(separator: ", ")
+    }
+
+    /// Classifies a report item against configured Work / Personal keywords.
+    /// Matches against the project title first, then the update text; longer keyword matches win.
+    func classify(project: String, update: String = "", fallback: ReportContent.Category = .other) -> ReportContent.Category {
+        guard !isEmpty else { return fallback }
+        let projectLower = project.lowercased()
+        let updateLower = update.lowercased()
+
+        func bestMatchLength(in keywords: [String], text: String) -> Int {
+            keywords.reduce(0) { best, raw in
+                let kw = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !kw.isEmpty, text.contains(kw) else { return best }
+                return max(best, kw.count)
+            }
+        }
+
+        let workProject = bestMatchLength(in: workKeywords, text: projectLower)
+        let personalProject = bestMatchLength(in: personalKeywords, text: projectLower)
+        if workProject > personalProject { return .work }
+        if personalProject > workProject { return .personal }
+        if workProject > 0 && personalProject > 0 { return fallback }
+
+        let workUpdate = bestMatchLength(in: workKeywords, text: updateLower)
+        let personalUpdate = bestMatchLength(in: personalKeywords, text: updateLower)
+        if workUpdate > personalUpdate { return .work }
+        if personalUpdate > workUpdate { return .personal }
+        return fallback
+    }
+
+    var promptGuidance: String? {
+        guard !isEmpty else { return nil }
+        var lines: [String] = []
+        if !workKeywords.isEmpty {
+            lines.append("- Work / company projects & keywords (`category=work`): \(workKeywords.joined(separator: ", "))")
+        }
+        if !personalKeywords.isEmpty {
+            lines.append("- Personal / side projects & keywords (`category=personal`): \(personalKeywords.joined(separator: ", "))")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+enum ReportCategoryFilter: String, CaseIterable, Identifiable, Sendable {
+    case all, work, personal
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: "All"
+        case .work: "Work"
+        case .personal: "Personal"
+        }
+    }
+
+    func matches(_ category: ReportContent.Category) -> Bool {
+        switch self {
+        case .all: true
+        case .work: category == .work
+        case .personal: category == .personal
+        }
+    }
+}
+
 struct ReportContent: Codable, Equatable, Sendable {
     enum Actor: String, Codable, CaseIterable, Sendable {
         case user, agent, teammate, system, unknown
+
+        var title: String {
+            switch self {
+            case .user: "You"
+            case .agent: "Agent"
+            case .teammate: "Teammate"
+            case .system: "System"
+            case .unknown: "Unknown"
+            }
+        }
     }
 
     enum Responsibility: String, Codable, CaseIterable, Sendable {
         case personalDirect, personalDelegated, personalDecision, teamWork, observed, background, unknown
+
         var title: String {
-            switch self { case .personalDirect: "My direct work"; case .personalDelegated: "My delegated work"; case .personalDecision: "My decision"; case .teamWork: "Team work"; case .observed: "Observed"; case .background: "Background"; case .unknown: "Unclear responsibility" }
+            switch self {
+            case .personalDirect: "Direct work"
+            case .personalDelegated: "Delegated"
+            case .personalDecision: "Decision"
+            case .teamWork: "Team work"
+            case .observed: "Observed"
+            case .background: "Background"
+            case .unknown: "Unclear"
+            }
         }
-        var isPersonalWork: Bool { self == .personalDirect || self == .personalDelegated || self == .personalDecision }
+
+        var isPersonalWork: Bool {
+            self == .personalDirect || self == .personalDelegated || self == .personalDecision
+        }
     }
 
-    enum Scope: String, Codable, CaseIterable, Sendable {
-        case owned, directed, participated, observed, background, unknown
+    enum Category: String, Codable, CaseIterable, Sendable {
+        case work, personal, other
+
         var title: String {
-            switch self { case .owned: "My work"; case .directed: "Directed / decided"; case .participated: "Participated"; case .observed: "Observed"; case .background: "Background"; case .unknown: "Unclear ownership" }
+            switch self {
+            case .work: "Work"
+            case .personal: "Personal"
+            case .other: "Other"
+            }
         }
-        var isPersonalWork: Bool { self == .owned || self == .directed || self == .participated }
+    }
+
+    /// Legacy ownership enum retained solely to decode older SQLite report rows cleanly.
+    private enum LegacyScope: String, Codable {
+        case owned, directed, participated, observed, background, unknown
     }
 
     struct Item: Codable, Equatable, Sendable {
@@ -108,25 +220,32 @@ struct ReportContent: Codable, Equatable, Sendable {
         let details: [String]?
         let timeHint: String?
         let status: Status
-        let scope: Scope
         let actor: Actor
         let responsibility: Responsibility
+        let category: Category
+        let tagID: String?
         let evidenceIDs: [String]
 
-        init(project: String, update: String, status: Status, evidenceIDs: [String], scope: Scope = .unknown,
+        init(project: String, update: String, status: Status, evidenceIDs: [String],
              actor: Actor = .unknown, responsibility: Responsibility = .unknown,
-             details: [String]? = nil, timeHint: String? = nil) {
+             category: Category = .other, tagID: String? = nil, details: [String]? = nil, timeHint: String? = nil) {
             self.project = project
             self.update = update
             self.details = details
             self.timeHint = timeHint
             self.status = status
-            self.scope = scope
             self.actor = actor
             self.responsibility = responsibility
+            self.category = category
+            let trimmedTag = tagID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.tagID = (trimmedTag?.isEmpty == false) ? trimmedTag : nil
             self.evidenceIDs = evidenceIDs
         }
-        private enum CodingKeys: String, CodingKey { case project, update, details, timeHint, status, scope, actor, responsibility, evidenceIDs }
+
+        private enum CodingKeys: String, CodingKey {
+            case project, update, details, timeHint, status, scope, actor, responsibility, category, tagID, evidenceIDs
+        }
+
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             project = try c.decode(String.self, forKey: .project)
@@ -134,14 +253,93 @@ struct ReportContent: Codable, Equatable, Sendable {
             details = try c.decodeIfPresent([String].self, forKey: .details)
             timeHint = try c.decodeIfPresent(String.self, forKey: .timeHint)
             status = try c.decode(Status.self, forKey: .status)
-            scope = try c.decodeIfPresent(Scope.self, forKey: .scope) ?? .unknown
             actor = try c.decodeIfPresent(Actor.self, forKey: .actor) ?? .unknown
             if let value = try c.decodeIfPresent(Responsibility.self, forKey: .responsibility) {
                 responsibility = value
             } else {
-                switch scope { case .owned: responsibility = .personalDirect; case .directed: responsibility = .personalDecision; case .participated: responsibility = .teamWork; case .observed: responsibility = .observed; case .background: responsibility = .background; case .unknown: responsibility = .unknown }
+                let legacyScope = try c.decodeIfPresent(LegacyScope.self, forKey: .scope) ?? .unknown
+                switch legacyScope {
+                case .owned: responsibility = .personalDirect
+                case .directed: responsibility = .personalDecision
+                case .participated: responsibility = .teamWork
+                case .observed: responsibility = .observed
+                case .background: responsibility = .background
+                case .unknown: responsibility = .unknown
+                }
             }
+            category = try c.decodeIfPresent(Category.self, forKey: .category) ?? .other
+            let rawTag = try c.decodeIfPresent(String.self, forKey: .tagID)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            tagID = (rawTag?.isEmpty == false) ? rawTag : nil
             evidenceIDs = try c.decode([String].self, forKey: .evidenceIDs)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(project, forKey: .project)
+            try c.encode(update, forKey: .update)
+            try c.encodeIfPresent(details, forKey: .details)
+            try c.encodeIfPresent(timeHint, forKey: .timeHint)
+            try c.encode(status, forKey: .status)
+            try c.encode(actor, forKey: .actor)
+            try c.encode(responsibility, forKey: .responsibility)
+            try c.encode(category, forKey: .category)
+            try c.encodeIfPresent(tagID, forKey: .tagID)
+            try c.encode(evidenceIDs, forKey: .evidenceIDs)
+        }
+
+        /// Enforces consistent `(actor, responsibility, status)` combinations.
+        static func normalizedAttribution(
+            actor: Actor,
+            responsibility: Responsibility,
+            status: Status
+        ) -> (actor: Actor, responsibility: Responsibility, status: Status) {
+            let normalizedActor: Actor
+            switch responsibility {
+            case .personalDirect, .personalDecision:
+                normalizedActor = .user
+            case .personalDelegated:
+                normalizedActor = (actor == .user || actor == .unknown) ? .agent : actor
+            case .teamWork, .observed, .background, .unknown:
+                normalizedActor = actor
+            }
+            let normalizedStatus: Status = (responsibility.isPersonalWork && status == .observed) ? .inProgress : status
+            return (normalizedActor, responsibility, normalizedStatus)
+        }
+
+        /// Human-readable attribution badge combining responsibility and actor cleanly.
+        var attributionLabel: String {
+            switch responsibility {
+            case .personalDirect:
+                return "Direct · You"
+            case .personalDelegated:
+                switch actor {
+                case .agent: return "Delegated · Agent"
+                case .teammate: return "Delegated · Teammate"
+                case .system: return "Delegated · System"
+                case .user, .unknown: return "Delegated · Agent"
+                }
+            case .personalDecision:
+                return "Decision · You"
+            case .teamWork:
+                return actor == .teammate ? "Team · Teammate" : "Team Work"
+            case .observed:
+                return actor == .unknown ? "Observed" : "Observed · \(actor.title)"
+            case .background:
+                return actor == .unknown ? "Background" : "Background · \(actor.title)"
+            case .unknown:
+                return actor == .unknown ? "Unclear" : actor.title
+            }
+        }
+
+        func effectiveCategory(using rules: ProjectCategoryRules, auditConfig: TimeAuditConfig? = nil) -> Category {
+            if let auditConfig {
+                return auditConfig.effectiveCategory(for: self, legacyRules: rules)
+            }
+            return rules.classify(project: project, update: update, fallback: category)
+        }
+
+        func effectiveTag(using auditConfig: TimeAuditConfig, legacyRules: ProjectCategoryRules = .empty) -> ActivityTag? {
+            auditConfig.classifyReportItem(project: project, update: update, explicitTagID: tagID, legacyRules: legacyRules)
         }
     }
 
@@ -153,11 +351,49 @@ struct ReportContent: Codable, Equatable, Sendable {
         var id: String { bundleID.isEmpty ? appName : bundleID }
     }
 
+    struct TagSlice: Codable, Equatable, Sendable, Identifiable {
+        let tagID: String
+        let tagName: String
+        let colorName: String
+        let seconds: TimeInterval
+
+        var id: String { tagID }
+    }
+
+    struct ProjectSlice: Codable, Equatable, Sendable, Identifiable {
+        let projectKey: String
+        let displayName: String
+        let appName: String
+        let bundleID: String
+        let tagID: String?
+        let tagName: String?
+        let seconds: TimeInterval
+        let isBlackBox: Bool
+
+        var id: String { "\(projectKey)|\(tagID ?? "")" }
+    }
+
     struct TimeSnapshot: Codable, Equatable, Sendable {
         let activeSeconds: TimeInterval
         let activeStart: Date?
         let activeEnd: Date?
         let topApps: [AppSlice]
+        let tagBreakdown: [TagSlice]?
+        let topProjects: [ProjectSlice]?
+
+        init(activeSeconds: TimeInterval,
+             activeStart: Date? = nil,
+             activeEnd: Date? = nil,
+             topApps: [AppSlice] = [],
+             tagBreakdown: [TagSlice]? = nil,
+             topProjects: [ProjectSlice]? = nil) {
+            self.activeSeconds = activeSeconds
+            self.activeStart = activeStart
+            self.activeEnd = activeEnd
+            self.topApps = topApps
+            self.tagBreakdown = tagBreakdown
+            self.topProjects = topProjects
+        }
     }
 
     struct BudgetStats: Codable, Equatable, Sendable {
@@ -216,8 +452,21 @@ struct ReportContent: Codable, Equatable, Sendable {
         self.fileActivitySince = fileActivitySince
     }
 
-    func markdown(for period: ReportPeriod) -> String {
-        var parts = ["# \(period.kind.title) Report · \(period.label)"]
+    func markdown(for period: ReportPeriod,
+                  filter: ReportCategoryFilter = .all,
+                  categoryRules: ProjectCategoryRules = .empty,
+                  auditConfig: TimeAuditConfig? = nil,
+                  tagFilterID: String? = nil) -> String {
+        let activeTagFilter = tagFilterID.flatMap { id in auditConfig?.tag(forID: id) }
+        let filterSuffix: String
+        if let activeTagFilter {
+            filterSuffix = " · \(activeTagFilter.name)"
+        } else if filter != .all {
+            filterSuffix = " · \(filter.title)"
+        } else {
+            filterSuffix = ""
+        }
+        var parts = ["# \(period.kind.title) Report\(filterSuffix) · \(period.label)"]
         if let headline, !headline.isEmpty {
             parts.append("**\(headline)**")
         }
@@ -233,22 +482,58 @@ struct ReportContent: Codable, Equatable, Sendable {
             if let s = snap.activeStart, let e = snap.activeEnd {
                 meta += " (\(s.formatted(date: .omitted, time: .shortened)) – \(e.formatted(date: .omitted, time: .shortened)))"
             }
+            if let tags = snap.tagBreakdown, !tags.isEmpty {
+                let tagSummary = tags.prefix(6).map { slice -> String in
+                    let mins = Int((slice.seconds / 60).rounded())
+                    let d = mins >= 60 ? "\(mins / 60)h \(mins % 60)m" : "\(mins)m"
+                    let pct = Int((slice.seconds / snap.activeSeconds * 100).rounded())
+                    return "\(slice.tagName) \(d) (\(pct)%)"
+                }.joined(separator: " · ")
+                meta += "\n> Time by tag: \(tagSummary)"
+            }
             if !snap.topApps.isEmpty {
                 let apps = snap.topApps.prefix(5).map { "\($0.appName) \(Int(($0.seconds / 60).rounded()))m" }.joined(separator: " · ")
-                meta += " · Top apps: \(apps)"
+                meta += "\n> Top apps: \(apps)"
             }
             parts.append("> \(meta)")
         }
-        if let overview, !overview.isEmpty {
+        let isFiltered = activeTagFilter != nil || filter != .all
+        if !isFiltered, let overview, !overview.isEmpty {
             parts.append("## Overview\n\n\(overview)")
         }
+
+        let visibleItems = items.filter { item in
+            if let activeTagFilter {
+                let matched = auditConfig.flatMap { item.effectiveTag(using: $0, legacyRules: categoryRules) }
+                return matched?.id == activeTagFilter.id
+            }
+            return filter.matches(item.effectiveCategory(using: categoryRules, auditConfig: auditConfig))
+        }
+
+        func formatBadges(for item: Item) -> String {
+            var badges: [String] = []
+            if let auditConfig, let tag = item.effectiveTag(using: auditConfig, legacyRules: categoryRules) {
+                if activeTagFilter == nil {
+                    badges.append("[\(tag.name)]")
+                }
+            } else {
+                let cat = item.effectiveCategory(using: categoryRules, auditConfig: auditConfig)
+                if filter == .all && cat != .other {
+                    badges.append("[\(cat.title)]")
+                }
+            }
+            badges.append("[\(item.attributionLabel)]")
+            return badges.joined(separator: " ")
+        }
+
         for status in Status.allCases {
-            let matching = items.filter { $0.status == status && $0.responsibility.isPersonalWork }
+            let matching = visibleItems.filter { $0.status == status && $0.responsibility.isPersonalWork }
             if !matching.isEmpty {
                 let blocks = matching.map { item -> String in
                     let hint = item.timeHint.flatMap { $0.isEmpty ? nil : " _(\($0))_" } ?? ""
+                    let badges = formatBadges(for: item)
                     let evidence = item.evidenceIDs.joined(separator: ", ")
-                    var block = "### \(item.project)\(hint)\n\n\(item.update)"
+                    var block = "### \(item.project)\(hint) · \(badges)\n\n\(item.update)"
                     if let details = item.details, !details.isEmpty {
                         block += "\n" + details.map { "- \($0)" }.joined(separator: "\n")
                     }
@@ -258,15 +543,31 @@ struct ReportContent: Codable, Equatable, Sendable {
                 parts.append("## \(status.title)\n\n" + blocks.joined(separator: "\n\n"))
             }
         }
-        let background = items.filter { !$0.responsibility.isPersonalWork }
+        let background = visibleItems.filter { !$0.responsibility.isPersonalWork }
         if !background.isEmpty {
-            parts.append("## Background observed\n\n" + background.map { "- **\($0.project)** · \($0.update)" }.joined(separator: "\n"))
+            let blocks = background.map { item -> String in
+                let hint = item.timeHint.flatMap { $0.isEmpty ? nil : " _(\($0))_" } ?? ""
+                let badges = formatBadges(for: item)
+                let evidence = item.evidenceIDs.joined(separator: ", ")
+                var block = "- **\(item.project)**\(hint) · \(badges): \(item.update)"
+                if let details = item.details, !details.isEmpty {
+                    block += "\n" + details.map { "  - \($0)" }.joined(separator: "\n")
+                }
+                if !evidence.isEmpty {
+                    block += "\n  _Evidence: \(evidence)_"
+                }
+                return block
+            }
+            parts.append("## Background & Observed\n\n" + blocks.joined(separator: "\n"))
         }
-        if let nextSteps, !nextSteps.isEmpty {
+        if !isFiltered, let nextSteps, !nextSteps.isEmpty {
             parts.append("## Next Steps & Follow-ups\n\n" + nextSteps.map { "- [ ] \($0)" }.joined(separator: "\n"))
         }
-        if items.isEmpty && (overview ?? "").isEmpty {
-            parts.append("No supported updates for this period.")
+        if visibleItems.isEmpty && (isFiltered || (overview ?? "").isEmpty) {
+            let label = activeTagFilter?.name ?? filter.title.lowercased()
+            parts.append(!isFiltered
+                ? "No supported updates for this period."
+                : "No \(label) updates for this period.")
         }
         return parts.joined(separator: "\n\n") + "\n"
     }

@@ -335,4 +335,78 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(impB.downloadingICloudChunks, 1)
         XCTAssertEqual(impB.skippedMismatchedChunks, 0)
     }
+
+    func testTimeAuditConfigSyncsAndMergesAcrossDevices() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-audit-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let key = SyncCrypto.generateKey()
+        let storeA = try JournalStore(path: ":memory:", deviceID: "mac-a", deviceName: "MacBook Pro")
+        let storeB = try JournalStore(path: ":memory:", deviceID: "mac-b", deviceName: "Mac mini")
+
+        // Mac A adds a rule + memory
+        var cfgA = try storeA.loadTimeAuditConfig()
+        cfgA.upsertRule(ClassificationRule(tagID: "side-growth", matchType: .windowContains, pattern: "myyt"))
+        cfgA.addMemory("YouTube channel ops belong to Side · Growth")
+        try storeA.saveTimeAuditConfig(cfgA)
+
+        // Mac B independently adds a different rule
+        var cfgB = try storeB.loadTimeAuditConfig()
+        cfgB.upsertRule(ClassificationRule(tagID: "work", matchType: .windowContains, pattern: "TRON"))
+        try storeB.saveTimeAuditConfig(cfgB)
+
+        // Sync A -> folder, then B -> folder (B merges A's rule & memory while keeping TRON), then A pulls B
+        _ = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: key))
+        let resB = try SyncEngine.sync(store: storeB, config: SyncConfig(folderURL: root, key: key))
+        XCTAssertTrue(resB.importedAuditConfig)
+
+        let mergedB = try storeB.loadTimeAuditConfig()
+        XCTAssertTrue(mergedB.rules.contains { $0.pattern == "myyt" && $0.tagID == "side-growth" })
+        XCTAssertTrue(mergedB.rules.contains { $0.pattern == "TRON" && $0.tagID == "work" })
+        XCTAssertEqual(mergedB.memories.count, 1)
+
+        // Mac A pulls Mac B's TRON rule
+        let resA = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: key))
+        XCTAssertTrue(resA.importedAuditConfig)
+        let mergedA = try storeA.loadTimeAuditConfig()
+        XCTAssertTrue(mergedA.rules.contains { $0.pattern == "TRON" && $0.tagID == "work" })
+        XCTAssertTrue(mergedA.rules.contains { $0.pattern == "myyt" && $0.tagID == "side-growth" })
+    }
+
+    func testDeviceManifestAdvertisesAutoReportsPeerStatus() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dayspool-peer-reports-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let key = SyncCrypto.generateKey()
+        let storeMini = try JournalStore(path: ":memory:", deviceID: "home-mini", deviceName: "Mac mini")
+        let storeMBP = try JournalStore(path: ":memory:", deviceID: "macbook", deviceName: "MacBook Pro")
+
+        _ = try SyncEngine.sync(
+            store: storeMini,
+            config: SyncConfig(folderURL: root, key: key, autoReportsEnabled: true, reportProviderLabel: "Codex CLI")
+        )
+        let mbpSync = try SyncEngine.sync(
+            store: storeMBP,
+            config: SyncConfig(folderURL: root, key: key, autoReportsEnabled: false)
+        )
+        let miniPeer = try XCTUnwrap(mbpSync.peers.first { $0.deviceID == "home-mini" })
+        XCTAssertTrue(miniPeer.autoReportsEnabled)
+        XCTAssertEqual(miniPeer.reportProviderLabel, "Codex CLI")
+
+        let selfPeer = try XCTUnwrap(mbpSync.peers.first { $0.deviceID == "macbook" })
+        XCTAssertFalse(selfPeer.autoReportsEnabled)
+        XCTAssertNil(selfPeer.reportProviderLabel)
+
+        // Turning off on Mac mini updates manifest cleanly
+        _ = try SyncEngine.sync(
+            store: storeMini,
+            config: SyncConfig(folderURL: root, key: key, autoReportsEnabled: false)
+        )
+        let peersAfter = SyncEngine.discoverPeers(in: root, localDeviceID: "macbook", key: key)
+        XCTAssertEqual(peersAfter.first { $0.deviceID == "home-mini" }?.autoReportsEnabled, false)
+    }
 }

@@ -176,6 +176,73 @@ extension ReportContent.Status {
     }
 }
 
+extension ReportContent.Responsibility {
+    var tint: Color {
+        switch self {
+        case .personalDirect: .blue
+        case .personalDelegated: .indigo
+        case .personalDecision: .purple
+        case .teamWork: .teal
+        case .observed: .secondary
+        case .background: .secondary
+        case .unknown: .secondary
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .personalDirect: "person.fill"
+        case .personalDelegated: "sparkles"
+        case .personalDecision: "checkmark.seal.fill"
+        case .teamWork: "person.3.fill"
+        case .observed: "eye.fill"
+        case .background: "circle.dotted"
+        case .unknown: "questionmark.circle"
+        }
+    }
+}
+
+extension ReportContent.Category {
+    var tint: Color {
+        switch self {
+        case .work: Color(red: 0.14, green: 0.45, blue: 0.88)
+        case .personal: Color(red: 0.09, green: 0.62, blue: 0.52)
+        case .other: .secondary
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .work: "briefcase.fill"
+        case .personal: "house.fill"
+        case .other: "tag"
+        }
+    }
+}
+
+enum TagPalette {
+    static func color(for name: String) -> Color {
+        switch name.lowercased() {
+        case "blue": Color(red: 0.32, green: 0.54, blue: 0.88)
+        case "indigo": Color(red: 0.50, green: 0.45, blue: 0.85)
+        case "teal": Color(red: 0.24, green: 0.66, blue: 0.60)
+        case "orange": Color(red: 0.85, green: 0.55, blue: 0.28)
+        case "green": Color(red: 0.30, green: 0.68, blue: 0.44)
+        case "rose": Color(red: 0.80, green: 0.38, blue: 0.50)
+        case "purple": Color(red: 0.64, green: 0.45, blue: 0.82)
+        default: .secondary
+        }
+    }
+}
+
+extension ActivityTag {
+    var color: Color { TagPalette.color(for: colorName) }
+}
+
+extension ReportContent.TagSlice {
+    var color: Color { TagPalette.color(for: colorName) }
+}
+
 // MARK: - Reusable Native macOS Components
 
 struct AppIconView: View {

@@ -9,6 +9,7 @@ enum SidebarSection: Hashable, Identifiable {
     case overview
     case timeline
     case files
+    case assistant
     case reports(ReportKind)
 
     var id: String {
@@ -16,6 +17,7 @@ enum SidebarSection: Hashable, Identifiable {
         case .overview: "overview"
         case .timeline: "timeline"
         case .files: "files"
+        case .assistant: "assistant"
         case .reports(let kind): "report:\(kind.rawValue)"
         }
     }
@@ -25,6 +27,7 @@ enum SidebarSection: Hashable, Identifiable {
         case .overview: "Overview"
         case .timeline: "Timeline"
         case .files: "File Activity"
+        case .assistant: "Assistant"
         case .reports(let kind): "\(kind.title) Reports"
         }
     }
@@ -49,6 +52,8 @@ final class DaySpoolModel {
     var reportModel: String
     var reportAPIKey: String
     var reportLanguage: String
+    var reportWorkKeywords: String
+    var reportPersonalKeywords: String
     var testingProvider = false
     var providerTestMessage: String?
     var providerTestSuccess: Bool?
@@ -137,6 +142,18 @@ final class DaySpoolModel {
     var databaseStats: DatabaseStats = .empty
     var reportList: [StoredReport] = []
 
+    // MARK: - Time Audit & Assistant
+    var timeAuditConfig: TimeAuditConfig = .defaultConfig()
+    var selectedDayBreakdown: TimeBreakdown = .empty
+    var recent7dBreakdown: TimeBreakdown = .empty
+    var recent14dBreakdown: TimeBreakdown = .empty
+    var clarifications: [ClarificationItem] = []
+    var assistantMessages: [AssistantChatMessage] = []
+    var assistantSending = false
+    var assistantError: String?
+    var lastClarificationToast: String?
+    var canUndoClarification = false
+
     // MARK: - Internal State
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let store: JournalStore?
@@ -146,6 +163,11 @@ final class DaySpoolModel {
     @ObservationIgnored private var jobID: UUID?
     @ObservationIgnored private var journalTask: Task<Void, Never>?
     @ObservationIgnored private var summaryTask: Task<Void, Never>?
+    @ObservationIgnored private var auditTask: Task<Void, Never>?
+    @ObservationIgnored private var auditSyncDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var undoAuditSnapshot: (config: TimeAuditConfig, item: ClarificationItem)?
+    @ObservationIgnored private var assistantTask: Task<Void, Never>?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
     @ObservationIgnored private var changeDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var calendar = ReportCalendar.local()
@@ -188,6 +210,8 @@ final class DaySpoolModel {
         reportAPIKey = testing ? "" : ReportAPIKeyStore.load(for: initialProvider)
         codexSince = defaults.object(forKey: "codexReportsSince") as? Date
         reportLanguage = defaults.string(forKey: "reportLanguage") ?? "Auto"
+        reportWorkKeywords = defaults.string(forKey: "reportWorkKeywords") ?? ""
+        reportPersonalKeywords = defaults.string(forKey: "reportPersonalKeywords") ?? ""
         syncEnabled = defaults.bool(forKey: "syncEnabled")
         syncFolderPath = defaults.string(forKey: "syncFolderPath") ?? ""
         syncIncludeTextAndOCR = defaults.object(forKey: "syncIncludeTextAndOCR") as? Bool ?? true
@@ -232,8 +256,10 @@ final class DaySpoolModel {
             }
             configureDefaultLaunchAtLogin()
             refreshSyncKeyStatus()
+            loadTimeAuditAndMessages()
             reloadReports()
             scheduleDayAnalyticsReload()
+            refreshTimeAuditAnalytics()
             scheduleJournalReload(debounce: false)
             refreshDatabaseStats()
             if ProcessInfo.processInfo.arguments.contains("--generate-today") {
@@ -361,7 +387,9 @@ final class DaySpoolModel {
                 includeTextAndOCR: syncIncludeTextAndOCR,
                 includeReports: syncIncludeReports,
                 key: key,
-                maxChunksPerPass: 2
+                maxChunksPerPass: 2,
+                autoReportsEnabled: codexEnabled,
+                reportProviderLabel: codexEnabled ? activeProviderLabel : nil
             )
             _ = try? SyncEngine.sync(store: store, config: config)
         }
@@ -542,6 +570,19 @@ final class DaySpoolModel {
         if enabled && !codexEnabled { codexSince = Date() }
         codexEnabled = enabled
         saveReportSettings()
+        if syncEnabled {
+            syncNow(forceExport: false)
+        }
+    }
+
+    /// Returns another synced Mac that currently advertises automatic AI reports enabled
+    /// with a matching encryption key (active within the last 14 days).
+    var activeRemoteAutoReportPeer: SyncPeerInfo? {
+        guard syncEnabled, syncIncludeReports else { return nil }
+        let staleCutoff = Date().addingTimeInterval(-14 * 86_400)
+        return syncPeers.first {
+            !$0.isCurrentDevice && $0.keyMatches && $0.autoReportsEnabled && $0.updatedAt >= staleCutoff
+        }
     }
 
     func selectCodex(at path: String) {
@@ -570,6 +611,288 @@ final class DaySpoolModel {
         saveReportSettings()
     }
 
+    var projectCategoryRules: ProjectCategoryRules {
+        ProjectCategoryRules(
+            workKeywords: ProjectCategoryRules.parse(reportWorkKeywords),
+            personalKeywords: ProjectCategoryRules.parse(reportPersonalKeywords)
+        )
+    }
+
+    func saveProjectCategoryRules() {
+        defaults.set(reportWorkKeywords, forKey: "reportWorkKeywords")
+        defaults.set(reportPersonalKeywords, forKey: "reportPersonalKeywords")
+        refreshTimeAuditAnalytics()
+    }
+
+    // MARK: - Time Audit Rules, Clarifications & AI Assistant
+
+    private func loadTimeAuditAndMessages() {
+        guard let store else { return }
+        do {
+            var loaded = try store.loadTimeAuditConfig()
+            let legacy = projectCategoryRules
+            if loaded.rules.isEmpty && !legacy.isEmpty {
+                loaded.seedFromLegacyKeywordsIfEmpty(legacy)
+                try? store.saveTimeAuditConfig(loaded)
+            }
+            timeAuditConfig = loaded
+            assistantMessages = (try? store.loadAssistantMessages()) ?? []
+        } catch {
+            timeAuditConfig = .defaultConfig()
+        }
+    }
+
+    private func persistTimeAuditConfig(_ updated: TimeAuditConfig, debounceAnalytics: Bool = false) {
+        timeAuditConfig = updated
+        guard let store else { return }
+        let snapshot = updated
+        Task.detached(priority: .utility) {
+            try? store.saveTimeAuditConfig(snapshot)
+        }
+        refreshTimeAuditAnalytics(debounceMs: debounceAnalytics ? 320 : 0)
+        if syncEnabled {
+            auditSyncDebounceTask?.cancel()
+            auditSyncDebounceTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(debounceAnalytics ? 1500 : 250))
+                guard !Task.isCancelled, let self, self.syncEnabled else { return }
+                self.syncNow(forceExport: true)
+            }
+        }
+    }
+
+    func refreshTimeAuditAnalytics(debounceMs: UInt64 = 0) {
+        guard let store, !testing else { return }
+        let config = timeAuditConfig
+        let legacy = projectCategoryRules
+        let cal = calendar
+        let selDate = selectedDate
+        let now = Date()
+
+        auditTask?.cancel()
+        auditTask = Task { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+                guard !Task.isCancelled else { return }
+            }
+            let computed = await Task.detached(priority: .userInitiated) { () -> (TimeBreakdown, TimeBreakdown, TimeBreakdown, [ClarificationItem]) in
+                let dayInterval = cal.dateInterval(of: .day, for: selDate) ?? DateInterval(start: selDate, duration: 86_400)
+                let interval14d = DateInterval(start: now.addingTimeInterval(-14 * 86_400), end: now)
+                let interval7d = DateInterval(start: now.addingTimeInterval(-7 * 86_400), end: now)
+
+                let samples14d = (try? store.activitySamples(in: interval14d)) ?? []
+                let samplesDay: [ActivitySample]
+                if dayInterval.start >= interval14d.start && dayInterval.end <= interval14d.end {
+                    samplesDay = samples14d.filter { $0.start < dayInterval.end && $0.end > dayInterval.start }
+                } else {
+                    samplesDay = (try? store.activitySamples(in: dayInterval)) ?? []
+                }
+                let samples7d = samples14d.filter { $0.start < interval7d.end && $0.end > interval7d.start }
+
+                let bDay = TimeBreakdownEngine.compute(samples: samplesDay, in: dayInterval, config: config, legacyRules: legacy)
+                let b7d = TimeBreakdownEngine.compute(samples: samples7d, in: interval7d, config: config, legacyRules: legacy)
+                let b14d = TimeBreakdownEngine.compute(samples: samples14d, in: interval14d, config: config, legacyRules: legacy)
+                let pending = ClarificationDetector.detect(samples: samples14d, in: interval14d, config: config, legacyRules: legacy)
+                return (bDay, b7d, b14d, pending)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.selectedDayBreakdown = computed.0
+            self.recent7dBreakdown = computed.1
+            self.recent14dBreakdown = computed.2
+            self.clarifications = computed.3
+        }
+    }
+
+    func resolveClarification(_ item: ClarificationItem, withTag tag: ActivityTag) {
+        let previousConfig = timeAuditConfig
+        var config = timeAuditConfig
+        switch item.kind {
+        case .unclassifiedProject, .aiQuestion:
+            guard !item.suggestedPattern.isEmpty else { return }
+            config.upsertRule(ClassificationRule(
+                tagID: tag.id,
+                matchType: item.suggestedMatchType,
+                pattern: item.suggestedPattern,
+                bundleFilter: item.suggestedBundleFilter,
+                note: "Confirmed from Clarification Inbox"
+            ))
+        case .blackBoxSession:
+            guard let start = item.blockStart, let end = item.blockEnd else { return }
+            config.addOverride(TimeBlockOverride(
+                start: start,
+                end: end,
+                bundleID: item.bundleID,
+                tagID: tag.id,
+                note: "Tagged \(item.appName) block"
+            ))
+        }
+        // Optimistic immediate removal so UI animates smoothly in 0ms instead of stalling on SQLite scan.
+        undoAuditSnapshot = (previousConfig, item)
+        canUndoClarification = true
+        clarifications.removeAll { $0.id == item.id }
+        showClarificationToast("\(item.title) → \(tag.name)")
+        persistTimeAuditConfig(config, debounceAnalytics: true)
+    }
+
+    func dismissClarification(_ item: ClarificationItem) {
+        let previousConfig = timeAuditConfig
+        var config = timeAuditConfig
+        config.dismissClarification(key: item.id)
+        undoAuditSnapshot = (previousConfig, item)
+        canUndoClarification = true
+        clarifications.removeAll { $0.id == item.id }
+        showClarificationToast("Skipped \(item.title)")
+        persistTimeAuditConfig(config, debounceAnalytics: true)
+    }
+
+    func undoLastClarification() {
+        guard let snap = undoAuditSnapshot else { return }
+        undoAuditSnapshot = nil
+        canUndoClarification = false
+        lastClarificationToast = nil
+        toastDismissTask?.cancel()
+        if !clarifications.contains(where: { $0.id == snap.item.id }) {
+            clarifications.insert(snap.item, at: 0)
+        }
+        persistTimeAuditConfig(snap.config, debounceAnalytics: false)
+    }
+
+    private func showClarificationToast(_ message: String) {
+        lastClarificationToast = message
+        toastDismissTask?.cancel()
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self else { return }
+            self.lastClarificationToast = nil
+            self.canUndoClarification = false
+        }
+    }
+
+    func quickAddRule(pattern: String, tag: ActivityTag, matchType: ClassificationRule.MatchType = .windowContains) {
+        var config = timeAuditConfig
+        config.upsertRule(ClassificationRule(tagID: tag.id, matchType: matchType, pattern: pattern))
+        persistTimeAuditConfig(config)
+    }
+
+    func deleteAuditRule(id: String) {
+        var config = timeAuditConfig
+        config.deleteRule(id: id)
+        persistTimeAuditConfig(config)
+    }
+
+    func upsertAuditTag(_ tag: ActivityTag) {
+        var config = timeAuditConfig
+        config.upsertTag(tag)
+        persistTimeAuditConfig(config)
+    }
+
+    func deleteAuditTag(id: String) {
+        var config = timeAuditConfig
+        config.deleteTag(id: id)
+        persistTimeAuditConfig(config)
+    }
+
+    func addAuditMemory(_ text: String) {
+        var config = timeAuditConfig
+        config.addMemory(text)
+        persistTimeAuditConfig(config)
+    }
+
+    func deleteAuditMemory(id: String) {
+        var config = timeAuditConfig
+        config.deleteMemory(id: id)
+        persistTimeAuditConfig(config)
+    }
+
+    func deleteAuditOverride(id: String) {
+        var config = timeAuditConfig
+        config.deleteOverride(id: id)
+        persistTimeAuditConfig(config)
+    }
+
+    func askAssistantProactiveScan() {
+        let langIsZh = reportLanguage.contains("Chinese") ||
+            (reportLanguage == "Auto" && Locale.preferredLanguages.first?.hasPrefix("zh") == true)
+        let prompt = langIsZh
+            ? "请主动扫描我最近 14 天未归类的高频项目、黑盒时段和近期日报中边界不清晰的事项，挑选 3–5 个最有价值的问题来问我，并附上你建议的标签或规则。"
+            : "Proactively scan my last 14 days of unclassified high-duration projects, black-box sessions, and ambiguous report items. Ask me 3–5 concise clarifying questions with suggested tags or rules."
+        sendAssistantMessage(prompt)
+    }
+
+    func clearAssistantChat() {
+        assistantTask?.cancel()
+        assistantSending = false
+        assistantError = nil
+        assistantMessages = []
+        try? store?.clearAssistantMessages()
+    }
+
+    func sendAssistantMessage(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !assistantSending, let store else { return }
+        let client: any ReportSummarizingClient
+        do {
+            client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
+        } catch {
+            assistantError = error.localizedDescription
+            return
+        }
+
+        let userMsg = AssistantChatMessage(role: .user, text: trimmed)
+        assistantMessages.append(userMsg)
+        try? store.appendAssistantMessage(userMsg)
+        assistantError = nil
+        assistantSending = true
+
+        let historySnapshot = assistantMessages
+        let configSnapshot = timeAuditConfig
+        let legacySnapshot = projectCategoryRules
+        let b14 = recent14dBreakdown
+        let b7 = recent7dBreakdown
+        let pendingClarifications = clarifications
+        let recentReports = Array(reportList.filter { $0.state == .ready }.prefix(8))
+        let lang = reportLanguage == "Auto"
+            ? (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "Simplified Chinese" : "English")
+            : reportLanguage
+
+        assistantTask = Task { [weak self] in
+            defer { self?.assistantSending = false }
+            do {
+                let reply = try await AssistantService.send(
+                    userMessage: trimmed,
+                    history: historySnapshot,
+                    config: configSnapshot,
+                    legacyRules: legacySnapshot,
+                    breakdown14d: b14,
+                    breakdown7d: b7,
+                    clarifications: pendingClarifications,
+                    recentReports: recentReports,
+                    language: lang,
+                    client: client
+                )
+                guard !Task.isCancelled, let self else { return }
+                var summaries: [String] = []
+                if !reply.actions.isEmpty {
+                    var updated = self.timeAuditConfig
+                    summaries = AssistantService.applyActions(reply.actions, to: &updated)
+                    if !summaries.isEmpty {
+                        self.persistTimeAuditConfig(updated)
+                    }
+                }
+                let assistantMsg = AssistantChatMessage(
+                    role: .assistant,
+                    text: reply.reply,
+                    appliedSummaries: summaries,
+                    followUps: reply.followUpQuestions
+                )
+                self.assistantMessages.append(assistantMsg)
+                try? store.appendAssistantMessage(assistantMsg)
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.assistantError = error.localizedDescription
+            }
+        }
+    }
+
     func saveReportSettings() {
         persistReportSettings()
         cancelJob()
@@ -588,6 +911,8 @@ final class DaySpoolModel {
             ReportAPIKeyStore.save(reportAPIKey, for: reportProviderKind)
         }
         defaults.set(reportLanguage, forKey: "reportLanguage")
+        defaults.set(reportWorkKeywords, forKey: "reportWorkKeywords")
+        defaults.set(reportPersonalKeywords, forKey: "reportPersonalKeywords")
         defaults.set(codexSince, forKey: "codexReportsSince")
     }
 
@@ -940,7 +1265,9 @@ final class DaySpoolModel {
             includeTextAndOCR: syncIncludeTextAndOCR,
             includeReports: syncIncludeReports,
             key: key,
-            exportMinInterval: forceExport ? 0 : 300
+            exportMinInterval: forceExport ? 0 : 300,
+            autoReportsEnabled: codexEnabled,
+            reportProviderLabel: codexEnabled ? activeProviderLabel : nil
         )
         syncing = true
         syncError = nil
@@ -968,9 +1295,13 @@ final class DaySpoolModel {
                     self.syncError = "Skipped \(result.skippedMismatchedChunks) chunk(s) encrypted with a different Sync Key."
                 }
                 if result.hadLocalChanges {
+                    if result.importedAuditConfig, let reloaded = try? store.loadTimeAuditConfig() {
+                        self.timeAuditConfig = reloaded
+                    }
                     self.reloadReports()
                     self.scheduleJournalReload(debounce: false, resetLimit: false)
                     self.scheduleDayAnalyticsReload()
+                    self.refreshTimeAuditAnalytics()
                     self.refreshDatabaseStats()
                 }
             } catch {
@@ -1114,6 +1445,7 @@ final class DaySpoolModel {
             self.todaySummary = result.1
             self.activeDays = result.2
             self.isLoadingSummary = false
+            self.refreshTimeAuditAnalytics()
         }
     }
 
@@ -1167,6 +1499,8 @@ final class DaySpoolModel {
         let lang = reportLanguage == "Auto"
             ? (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "Simplified Chinese" : "English")
             : reportLanguage
+        let categoryRules = projectCategoryRules
+        let auditConfig = timeAuditConfig
         let id = UUID()
         jobID = id
         generating = true
@@ -1183,7 +1517,8 @@ final class DaySpoolModel {
                 }
             }
             do {
-                let output = try await ReportGenerator(store: store, client: client)
+                let output = try await ReportGenerator(store: store, client: client,
+                                                       categoryRules: categoryRules, auditConfig: auditConfig)
                     .generate(period: report.period, language: lang, after: cutoff, filesSince: filesSince)
                 try Task.checkCancellation()
                 try store.save(output, for: report.period)

@@ -198,12 +198,18 @@ struct SyncConfig: Sendable {
     let compactThreshold: Int
     /// Only compact local chunks older than this age so peers have time to finish downloading.
     let compactMinAge: TimeInterval
+    /// Whether this Mac currently has automatic AI report generation enabled (advertised in device.json).
+    let autoReportsEnabled: Bool
+    /// Human-readable active report provider label (e.g. "Codex CLI") when auto reports are enabled.
+    let reportProviderLabel: String?
 
     init(folderURL: URL, includeTextAndOCR: Bool = true, includeReports: Bool = true,
          key: SymmetricKey, maxChunksPerPass: Int = 20,
          exportMinInterval: TimeInterval = 0,
          compactThreshold: Int = 80,
-         compactMinAge: TimeInterval = 300) {
+         compactMinAge: TimeInterval = 300,
+         autoReportsEnabled: Bool = false,
+         reportProviderLabel: String? = nil) {
         self.folderURL = folderURL
         self.includeTextAndOCR = includeTextAndOCR
         self.includeReports = includeReports
@@ -212,6 +218,8 @@ struct SyncConfig: Sendable {
         self.exportMinInterval = exportMinInterval
         self.compactThreshold = compactThreshold
         self.compactMinAge = compactMinAge
+        self.autoReportsEnabled = autoReportsEnabled
+        self.reportProviderLabel = reportProviderLabel
     }
 }
 
@@ -222,6 +230,21 @@ struct SyncPeerInfo: Identifiable, Equatable, Sendable {
     let updatedAt: Date
     let isCurrentDevice: Bool
     let keyMatches: Bool
+    let autoReportsEnabled: Bool
+    let reportProviderLabel: String?
+
+    init(deviceID: String, deviceName: String, keyFingerprint: String, updatedAt: Date,
+         isCurrentDevice: Bool, keyMatches: Bool,
+         autoReportsEnabled: Bool = false, reportProviderLabel: String? = nil) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.keyFingerprint = keyFingerprint
+        self.updatedAt = updatedAt
+        self.isCurrentDevice = isCurrentDevice
+        self.keyMatches = keyMatches
+        self.autoReportsEnabled = autoReportsEnabled
+        self.reportProviderLabel = reportProviderLabel
+    }
 
     var id: String { deviceID }
 }
@@ -233,14 +256,34 @@ struct SyncResult: Equatable, Sendable {
     let importedEvents: Int
     let importedDeletions: Int
     let importedReports: Int
+    let importedAuditConfig: Bool
     let skippedMismatchedChunks: Int
     let downloadingICloudChunks: Int
     let compactedChunks: Int
     let peers: [SyncPeerInfo]
     let syncedAt: Date
 
+    init(exportedEvents: Int, exportedDeletions: Int, exportedReports: Int,
+         importedEvents: Int, importedDeletions: Int, importedReports: Int,
+         importedAuditConfig: Bool = false,
+         skippedMismatchedChunks: Int, downloadingICloudChunks: Int, compactedChunks: Int,
+         peers: [SyncPeerInfo], syncedAt: Date) {
+        self.exportedEvents = exportedEvents
+        self.exportedDeletions = exportedDeletions
+        self.exportedReports = exportedReports
+        self.importedEvents = importedEvents
+        self.importedDeletions = importedDeletions
+        self.importedReports = importedReports
+        self.importedAuditConfig = importedAuditConfig
+        self.skippedMismatchedChunks = skippedMismatchedChunks
+        self.downloadingICloudChunks = downloadingICloudChunks
+        self.compactedChunks = compactedChunks
+        self.peers = peers
+        self.syncedAt = syncedAt
+    }
+
     var hadLocalChanges: Bool {
-        importedEvents > 0 || importedDeletions > 0 || importedReports > 0
+        importedEvents > 0 || importedDeletions > 0 || importedReports > 0 || importedAuditConfig
     }
 }
 
@@ -251,6 +294,8 @@ enum SyncEngine {
         let deviceName: String
         let keyFingerprint: String
         let updatedAt: Date
+        let autoReportsEnabled: Bool?
+        let reportProviderLabel: String?
     }
 
     private struct SyncEventRecord: Codable {
@@ -289,6 +334,21 @@ enum SyncEngine {
         let events: [SyncEventRecord]
         let deletedEventIDs: [String]
         let reports: [SyncReportRecord]
+        let auditConfig: TimeAuditConfig?
+
+        init(version: Int, deviceID: String, deviceName: String, seq: Int, createdAt: Date,
+             events: [SyncEventRecord], deletedEventIDs: [String], reports: [SyncReportRecord],
+             auditConfig: TimeAuditConfig? = nil) {
+            self.version = version
+            self.deviceID = deviceID
+            self.deviceName = deviceName
+            self.seq = seq
+            self.createdAt = createdAt
+            self.events = events
+            self.deletedEventIDs = deletedEventIDs
+            self.reports = reports
+            self.auditConfig = auditConfig
+        }
     }
 
     private static let chunkSuffix = ".dschunk.enc"
@@ -319,7 +379,9 @@ enum SyncEngine {
             deviceID: store.localDeviceID,
             deviceName: store.localDeviceName,
             keyFingerprint: keyFingerprint,
-            updatedAt: now
+            updatedAt: now,
+            autoReportsEnabled: config.autoReportsEnabled,
+            reportProviderLabel: config.autoReportsEnabled ? config.reportProviderLabel : nil
         )
         let manifestEncoder = JSONEncoder()
         manifestEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -350,6 +412,7 @@ enum SyncEngine {
             importedEvents: imported.events,
             importedDeletions: imported.deletions,
             importedReports: imported.reports,
+            importedAuditConfig: imported.importedAuditConfig,
             skippedMismatchedChunks: imported.mismatchedChunks,
             downloadingICloudChunks: imported.downloadingICloudChunks,
             compactedChunks: compacted,
@@ -384,7 +447,9 @@ enum SyncEngine {
                 keyFingerprint: manifest.keyFingerprint,
                 updatedAt: manifest.updatedAt,
                 isCurrentDevice: manifest.deviceID == localDeviceID,
-                keyMatches: localFP == nil ? true : manifest.keyFingerprint == localFP
+                keyMatches: localFP == nil ? true : manifest.keyFingerprint == localFP,
+                autoReportsEnabled: manifest.autoReportsEnabled ?? false,
+                reportProviderLabel: manifest.reportProviderLabel
             )
         }.sorted { lhs, rhs in
             if lhs.isCurrentDevice != rhs.isCurrentDevice { return lhs.isCurrentDevice }
@@ -428,6 +493,16 @@ enum SyncEngine {
             }
         }
 
+        var lastExportedAuditHash = try store.syncState(forKey: "exported_audit_config_hash")
+        let localAuditConfig = try store.loadTimeAuditConfig()
+        let localAuditHash = localAuditConfig.contentHash()
+        let hasCustomAuditData = !localAuditConfig.rules.isEmpty
+            || !localAuditConfig.overrides.isEmpty
+            || !localAuditConfig.memories.isEmpty
+            || !localAuditConfig.dismissedKeys.isEmpty
+            || !localAuditConfig.deletedIDs.isEmpty
+            || localAuditConfig.tags != ActivityTag.defaults
+
         var totalEvents = 0
         var totalDeletions = 0
         var totalReports = 0
@@ -455,16 +530,18 @@ enum SyncEngine {
             } else {
                 pendingReports = []
             }
+            let pendingAuditConfig: TimeAuditConfig? = (pass == 0 && hasCustomAuditData && lastExportedAuditHash != localAuditHash)
+                ? localAuditConfig : nil
 
-            if eventRows.isEmpty && tombstones.isEmpty && pendingReports.isEmpty {
+            if eventRows.isEmpty && tombstones.isEmpty && pendingReports.isEmpty && pendingAuditConfig == nil {
                 break
             }
 
             // Throttle routine tiny incremental exports (e.g. live session ticking every minute)
-            // while flushing immediately for deletions, reports, large bursts, or forced syncs.
+            // while flushing immediately for deletions, reports, audit rule changes, large bursts, or forced syncs.
             if pass == 0 && config.exportMinInterval > 0 {
                 let elapsed = now.timeIntervalSince1970 - lastExportWallTS
-                let hasUrgent = !tombstones.isEmpty || !pendingReports.isEmpty || eventRows.count >= urgentEventFlushThreshold
+                let hasUrgent = !tombstones.isEmpty || !pendingReports.isEmpty || pendingAuditConfig != nil || eventRows.count >= urgentEventFlushThreshold
                 if !hasUrgent && elapsed < config.exportMinInterval {
                     break
                 }
@@ -519,7 +596,8 @@ enum SyncEngine {
                 createdAt: now,
                 events: sanitizedEvents,
                 deletedEventIDs: tombstones.map(\.eventID),
-                reports: reportRecords
+                reports: reportRecords,
+                auditConfig: pendingAuditConfig
             )
 
             let rawJSON = try encoder.encode(payload)
@@ -548,6 +626,10 @@ enum SyncEngine {
                     exportedReportHashes[entry.item.report.period.id] = entry.hash
                 }
                 try store.setSyncState(encodeReportHashCursor(exportedReportHashes), forKey: "exported_report_hashes")
+            }
+            if pendingAuditConfig != nil {
+                lastExportedAuditHash = localAuditHash
+                try store.setSyncState(localAuditHash, forKey: "exported_audit_config_hash")
             }
 
             totalEvents += eventRows.count
@@ -601,6 +683,7 @@ enum SyncEngine {
         var mergedEvents: [String: SyncEventRecord] = [:]
         var mergedDeletions: Set<String> = []
         var mergedReports: [String: (record: SyncReportRecord, updatedAt: Date)] = [:]
+        var mergedAuditConfig: TimeAuditConfig?
         var decodedURLs: [URL] = []
 
         for url in batch {
@@ -645,6 +728,9 @@ enum SyncEngine {
                 }
                 mergedReports[rep.id] = (rep, repTS)
             }
+            if let incomingAudit = payload.auditConfig {
+                mergedAuditConfig = mergedAuditConfig?.merged(with: incomingAudit) ?? incomingAudit
+            }
         }
 
         guard decodedURLs.count >= config.compactThreshold else { return 0 }
@@ -673,7 +759,8 @@ enum SyncEngine {
             createdAt: now,
             events: orderedEvents,
             deletedEventIDs: mergedDeletions.sorted(),
-            reports: orderedReports
+            reports: orderedReports,
+            auditConfig: mergedAuditConfig
         )
 
         let encoder = JSONEncoder()
@@ -706,7 +793,7 @@ enum SyncEngine {
         devicesRoot: URL,
         localKeyFingerprint: String,
         now: Date
-    ) throws -> (events: Int, deletions: Int, reports: Int, mismatchedChunks: Int, downloadingICloudChunks: Int, peers: [SyncPeerInfo]) {
+    ) throws -> (events: Int, deletions: Int, reports: Int, importedAuditConfig: Bool, mismatchedChunks: Int, downloadingICloudChunks: Int, peers: [SyncPeerInfo]) {
         let fm = FileManager.default
         let deviceDirs = (try? fm.contentsOfDirectory(
             at: devicesRoot,
@@ -721,6 +808,7 @@ enum SyncEngine {
         var totalEvents = 0
         var totalDeletions = 0
         var totalReports = 0
+        var importedAuditConfig = false
         var mismatchedChunks = 0
         var downloadingICloudChunks = 0
 
@@ -739,7 +827,9 @@ enum SyncEngine {
                     keyFingerprint: manifest.keyFingerprint,
                     updatedAt: manifest.updatedAt,
                     isCurrentDevice: manifest.deviceID == store.localDeviceID,
-                    keyMatches: manifest.keyFingerprint == localKeyFingerprint
+                    keyMatches: manifest.keyFingerprint == localKeyFingerprint,
+                    autoReportsEnabled: manifest.autoReportsEnabled ?? false,
+                    reportProviderLabel: manifest.reportProviderLabel
                 ))
             }
 
@@ -840,6 +930,16 @@ enum SyncEngine {
                 totalEvents += applied.eventsApplied
                 totalDeletions += applied.deletionsApplied
                 totalReports += applied.reportsApplied
+
+                if let remoteAudit = payload.auditConfig {
+                    let localAudit = try store.loadTimeAuditConfig()
+                    let merged = localAudit.merged(with: remoteAudit)
+                    if merged != localAudit {
+                        try store.saveTimeAuditConfig(merged)
+                        try store.setSyncState(merged.contentHash(), forKey: "exported_audit_config_hash")
+                        importedAuditConfig = true
+                    }
+                }
             }
         }
 
@@ -848,7 +948,7 @@ enum SyncEngine {
             return lhs.updatedAt > rhs.updatedAt
         }
 
-        return (totalEvents, totalDeletions, totalReports, mismatchedChunks, downloadingICloudChunks, peers)
+        return (totalEvents, totalDeletions, totalReports, importedAuditConfig, mismatchedChunks, downloadingICloudChunks, peers)
     }
 
     // MARK: - Helpers

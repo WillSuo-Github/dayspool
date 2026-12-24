@@ -117,7 +117,7 @@ struct JournalEvent: Identifiable, Equatable, Sendable {
     var end: Date
     let bundleID: String
     let appName: String
-    let window: String
+    var window: String
     let body: String
     let sessionID: String?
     let meta: String?

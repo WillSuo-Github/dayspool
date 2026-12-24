@@ -156,10 +156,11 @@ final class CaptureCoordinator {
             endSession()
             return
         }
+        let appName = app.localizedName ?? id
         let isBrowser = AccessibilityReader.isBrowser(bundleID: id)
         let shouldQueryBrowserURL = isBrowser && (sessionPID != app.processIdentifier || now.timeIntervalSince(lastBrowserURLCheck) >= 3.0)
         let focus = AXIsProcessTrusted()
-            ? AccessibilityReader.focus(pid: app.processIdentifier, bundleID: id, includeBrowserURL: shouldQueryBrowserURL)
+            ? AccessibilityReader.focus(pid: app.processIdentifier, bundleID: id, appName: appName, includeBrowserURL: shouldQueryBrowserURL)
             : nil
         if let fixtureWindow, focus?.window?.title != fixtureWindow {
             fixtureStage("window", "waiting for exact accessible fixture window")
@@ -181,7 +182,7 @@ final class CaptureCoordinator {
                 activeBrowserURL = cached.url
             } else if AXIsProcessTrusted() {
                 // Window title changed within the 3s window: refresh URL immediately.
-                let refreshed = AccessibilityReader.focus(pid: app.processIdentifier, bundleID: id, includeBrowserURL: true)
+                let refreshed = AccessibilityReader.focus(pid: app.processIdentifier, bundleID: id, appName: appName, includeBrowserURL: true)
                 lastBrowserURLCheck = now
                 cachedBrowserURL = (app.processIdentifier, rawTitle, refreshed?.browserURL)
                 activeBrowserURL = refreshed?.browserURL
@@ -192,13 +193,15 @@ final class CaptureCoordinator {
             activeBrowserURL = nil
         }
 
-        let enrichedTitle = AccessibilityReader.enrichedWindowTitle(title: rawTitle, browserURL: activeBrowserURL)
-        // Protected fields suppress all content and start a new metadata-only segment.
-        var window = String(enrichedTitle.prefix(240))
-        // Anti-shatter: ignore brief (<= 2s) transient empty titles from the same app process.
-        if session?.bundleID == id && sessionPID == app.processIdentifier && window.isEmpty && !(session?.window.isEmpty ?? true) {
+        // Preserve browser URL even when page title is very long (> 200 chars).
+        var window = AccessibilityReader.enrichedWindowTitle(title: rawTitle, browserURL: activeBrowserURL, maxLength: 240)
+        // Anti-shatter: ignore brief (<= 2.5s) transient empty OR bare app-name title flickers
+        // from the same app process (e.g. Electron route changes or tab switches).
+        let isBareNew = AccessibilityReader.isBareTitle(window, appName: appName)
+        let hasRealExisting = session.map { !AccessibilityReader.isBareTitle($0.window, appName: appName) } ?? false
+        if session?.bundleID == id && sessionPID == app.processIdentifier && isBareNew && hasRealExisting {
             emptyWindowTicks += 1
-            if emptyWindowTicks <= 4, let existingWindow = session?.window {
+            if emptyWindowTicks <= 5, let existingWindow = session?.window {
                 window = existingWindow
             }
         } else {
@@ -209,7 +212,7 @@ final class CaptureCoordinator {
             flushObservedEdit()
             endSession()
             let event = JournalEvent(kind: .activity, start: now, bundleID: id,
-                                     appName: app.localizedName ?? id, window: window)
+                                     appName: appName, window: window)
             do { try store.insert(event) } catch { onError("Could not save an activity."); return }
             session = event
             sessionPID = app.processIdentifier
@@ -589,7 +592,18 @@ final class CaptureCoordinator {
                 let dedupeKey = snapshot.structured.contentDedupeKey
                 guard !trimmed.isEmpty, !dedupeKey.isEmpty, dedupeKey != self.lastOCR else { return }
                 self.lastOCR = dedupeKey
-                self.insertContent(trimmed, kind: .ocr, at: date, session: session, meta: snapshot.structured.encodedJSON())
+                // If the active session only had a bare/empty window title, enrich it in-place from the OCR header!
+                var updatedSession = session
+                if AccessibilityReader.isBareTitle(session.window, appName: session.appName),
+                   let inferred = ScreenTextReader.extractTitleHint(from: snapshot.structured, appName: session.appName) {
+                    try? self.store.updateActivityWindow(session.id, window: inferred)
+                    updatedSession.window = inferred
+                    if self.session?.id == session.id {
+                        self.session?.window = inferred
+                        self.onLiveSession(self.session)
+                    }
+                }
+                self.insertContent(trimmed, kind: .ocr, at: date, session: updatedSession, meta: snapshot.structured.encodedJSON())
                 self.fixtureStage("ocr", "submitted OCR text to journal")
             } catch {
                 // Windows may disappear between enumeration and capture; try again on the next sample.

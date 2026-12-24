@@ -27,6 +27,9 @@ struct OverviewView: View {
                     emptyDayCard
                 } else {
                     kpiGrid
+                    if model.selectedDayBreakdown.totalSeconds > 0 {
+                        tagBreakdownCard
+                    }
                     hourlyRhythmCard
                     bottomColumns
                 }
@@ -232,6 +235,119 @@ struct OverviewView: View {
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - Time by Tag Breakdown Card
+
+    private var tagBreakdownCard: some View {
+        let breakdown = model.selectedDayBreakdown
+        return SurfaceCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Time by Tag")
+                            .font(.headline)
+                        Text("Exact SQLite duration across your configured tags (\(breakdown.classifiedPercentage)% classified)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !model.clarifications.isEmpty {
+                        Button {
+                            model.activeSection = .assistant
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "questionmark.circle.fill")
+                                    .font(.caption2)
+                                Text("\(model.clarifications.count) needs tagging")
+                                    .font(.caption.weight(.semibold))
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                // Proportional stacked bar
+                GeometryReader { geo in
+                    HStack(spacing: 2) {
+                        ForEach(breakdown.tagSlices) { slice in
+                            let frac = max(0.015, slice.seconds / max(1, breakdown.totalSeconds))
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(slice.color.gradient)
+                                .frame(width: max(6, (geo.size.width - CGFloat(max(0, breakdown.tagSlices.count - 1) * 2)) * frac))
+                                .help("\(slice.tagName): \(DurationFormatter.compact(slice.seconds))")
+                        }
+                    }
+                }
+                .frame(height: 10)
+
+                // Tag pills with exact duration + percentage
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 8) {
+                    ForEach(breakdown.tagSlices) { slice in
+                        let pct = breakdown.totalSeconds > 0
+                            ? Int((slice.seconds / breakdown.totalSeconds * 100).rounded())
+                            : 0
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(slice.color)
+                                .frame(width: 8, height: 8)
+                            Text(slice.tagName)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(DurationFormatter.compact(slice.seconds))
+                                .font(.callout.weight(.semibold).monospacedDigit())
+                            Text("\(pct)%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+
+                // Top projects / windows strip
+                if !breakdown.projectSlices.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Top Projects & Windows")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(breakdown.projectSlices.prefix(8)) { proj in
+                                    HStack(spacing: 6) {
+                                        AppIconView(bundleID: proj.bundleID, appName: proj.appName, size: 15)
+                                        Text(verbatim: proj.displayName)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                        if let tagName = proj.tagName {
+                                            Text(tagName)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(DurationFormatter.compact(proj.seconds))
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.primary.opacity(0.045), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

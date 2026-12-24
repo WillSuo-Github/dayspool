@@ -283,4 +283,41 @@ enum ScreenTextReader {
         abs(lhs.minX - rhs.minX) <= 6 && abs(lhs.minY - rhs.minY) <= 6 &&
             abs(lhs.width - rhs.width) <= 6 && abs(lhs.height - rhs.height) <= 6
     }
+
+    /// Extracts a concise, meaningful window/conversation title from structured OCR when an app
+    /// (e.g. T3 Code New Thread/Automations, ChatGPT, WeChat) only exposed a bare app-name title.
+    static func extractTitleHint(from structured: StructuredOCR, appName: String) -> String? {
+        let noiseTokens: Set<String> = [
+            "t3 code", "nightly", "beta", "search", "working", "pinned", "threads",
+            "new thread", "new chat", "chats", "weixin", "wechat", "chatgpt", "dot",
+            "no project", "done", "today", "yesterday", "messages", "contacts", "settings"
+        ]
+
+        // 1. Prefer structured top header lines (e.g. "Bittorrent-macOS / New thread", chat contact name)
+        for line in structured.header {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 3 && trimmed.count <= 90 else { continue }
+            if AccessibilityReader.isBareTitle(trimmed, appName: appName) { continue }
+            if noiseTokens.contains(trimmed.lowercased()) { continue }
+            return trimmed
+        }
+
+        // 2. Check top main-pane lines for clear project/page headers (e.g. "What should we build in Bittorrent-macos?")
+        for line in structured.main.prefix(5) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 4 && trimmed.count <= 90 else { continue }
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("what should we build in ") {
+                let project = String(trimmed.dropFirst("what should we build in ".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "?？ "))
+                if !project.isEmpty {
+                    return "\(project) / New thread"
+                }
+            }
+            if trimmed.contains(" / "), !AccessibilityReader.isBareTitle(trimmed, appName: appName) {
+                return trimmed
+            }
+        }
+        return nil
+    }
 }

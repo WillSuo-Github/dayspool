@@ -27,11 +27,18 @@ struct CodexCLI: ReportSummarizingClient {
         CLILocator.locate(binary: "codex", override: override, environment: environment)
     }
 
-    func summarize(kind: ReportKind, input: [ReportInput], language: String) async throws -> ReportContent {
-        try await summarize(kind: kind, input: input, language: language, timeContext: nil)
+    func summarize(kind: ReportKind, input: [ReportInput], language: String, timeContext: String? = nil,
+                   categoryRules: ProjectCategoryRules = .empty, auditConfig: TimeAuditConfig = .defaultConfig()) async throws -> ReportContent {
+        let prompt = try ReportPromptBuilder.buildPrompt(kind: kind, input: input, language: language,
+                                                         timeContext: timeContext, categoryRules: categoryRules, auditConfig: auditConfig)
+        let text = try await completeStructuredJSON(prompt: prompt, jsonSchema: ReportPromptBuilder.jsonSchema)
+        guard let output = ReportPromptBuilder.decodeReportJSON(from: text) else {
+            throw Failure.invalidReport
+        }
+        return output
     }
 
-    func summarize(kind: ReportKind, input: [ReportInput], language: String, timeContext: String?) async throws -> ReportContent {
+    func completeStructuredJSON(prompt: String, jsonSchema: [String: Any]) async throws -> String {
         try Task.checkCancellation()
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("DaySpool-Codex-" + UUID().uuidString, isDirectory: true)
@@ -40,9 +47,7 @@ struct CodexCLI: ReportSummarizingClient {
         defer { try? FileManager.default.removeItem(at: folder) }
         let schemaURL = folder.appendingPathComponent("schema.json")
         let resultURL = folder.appendingPathComponent("report.json")
-        try JSONSerialization.data(withJSONObject: ReportPromptBuilder.jsonSchema, options: [.sortedKeys]).write(to: schemaURL)
-
-        let prompt = try ReportPromptBuilder.buildPrompt(kind: kind, input: input, language: language, timeContext: timeContext)
+        try JSONSerialization.data(withJSONObject: jsonSchema, options: [.sortedKeys]).write(to: schemaURL)
 
         var args = [
             "--ask-for-approval", "never", "exec", "--sandbox", "read-only",
@@ -82,11 +87,10 @@ struct CodexCLI: ReportSummarizingClient {
         }
         try Task.checkCancellation()
         guard status == 0 else { throw Failure.failed }
-        guard let bytes = try? Data(contentsOf: resultURL), bytes.count <= 128_000,
-              let text = String(data: bytes, encoding: .utf8),
-              let output = ReportPromptBuilder.decodeReportJSON(from: text) else {
+        guard let bytes = try? Data(contentsOf: resultURL), bytes.count <= 256_000,
+              let text = String(data: bytes, encoding: .utf8) else {
             throw Failure.invalidReport
         }
-        return output
+        return text
     }
 }

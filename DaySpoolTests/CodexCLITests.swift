@@ -260,6 +260,298 @@ final class CodexCLITests: XCTestCase {
         XCTAssertEqual(kept.map(\.id), ["ocr-2", "ocr-3"])
     }
 
+    func testAttributionNormalizationAndLegacyScopeCompatibility() throws {
+        // Contradictory (actor, responsibility, status) pairs are normalized in ReportGenerator.validate
+        let raw = ReportContent(items: [
+            .init(project: "Vupilo", update: "Delegated review to Agent", status: .completed,
+                  evidenceIDs: ["e1"], actor: .user, responsibility: .personalDelegated, category: .other),
+            .init(project: "SuperApp", update: "Decided pricing model", status: .observed,
+                  evidenceIDs: ["e2"], actor: .agent, responsibility: .personalDecision, category: .other),
+            .init(project: "Docs", update: "Delegated follow-up to teammate", status: .inProgress,
+                  evidenceIDs: ["e3"], actor: .teammate, responsibility: .personalDelegated, category: .work),
+            .init(project: "News", update: "Read industry article", status: .observed,
+                  evidenceIDs: ["e4"], actor: .unknown, responsibility: .observed, category: .other)
+        ])
+        let rules = ProjectCategoryRules(
+            workKeywords: ["Docs"],
+            personalKeywords: ["Vupilo", "SuperApp"]
+        )
+        let validated = try ReportGenerator.validate(raw, allowed: ["e1", "e2", "e3", "e4"], categoryRules: rules)
+        XCTAssertEqual(validated.items.count, 4)
+
+        XCTAssertEqual(validated.items[0].actor, .agent)
+        XCTAssertEqual(validated.items[0].responsibility, .personalDelegated)
+        XCTAssertEqual(validated.items[0].category, .personal)
+        XCTAssertEqual(validated.items[0].attributionLabel, "Delegated · Agent")
+
+        XCTAssertEqual(validated.items[1].actor, .user)
+        XCTAssertEqual(validated.items[1].responsibility, .personalDecision)
+        XCTAssertEqual(validated.items[1].status, .inProgress)
+        XCTAssertEqual(validated.items[1].category, .personal)
+        XCTAssertEqual(validated.items[1].attributionLabel, "Decision · You")
+
+        XCTAssertEqual(validated.items[2].actor, .teammate)
+        XCTAssertEqual(validated.items[2].category, .work)
+        XCTAssertEqual(validated.items[2].attributionLabel, "Delegated · Teammate")
+
+        XCTAssertEqual(validated.items[3].actor, .unknown)
+        XCTAssertEqual(validated.items[3].responsibility, .observed)
+        XCTAssertEqual(validated.items[3].status, .observed)
+
+        // Legacy scope JSON still decodes cleanly, while newly encoded JSON omits legacy scope
+        let legacyJSON = #"{"items":[{"project":"Legacy","update":"Owned task","status":"completed","scope":"owned","evidenceIDs":["e1"]}]}"#
+        let legacyDecoded = try XCTUnwrap(ReportPromptBuilder.decodeReportJSON(from: legacyJSON))
+        XCTAssertEqual(legacyDecoded.items.first?.responsibility, .personalDirect)
+        XCTAssertEqual(legacyDecoded.items.first?.category, .other)
+
+        let encoded = String(decoding: try JSONEncoder().encode(validated), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("\"scope\""))
+        XCTAssertTrue(encoded.contains("\"category\""))
+
+        // JSON schema requires actor, responsibility, category and drops legacy scope
+        let itemProps = (ReportPromptBuilder.jsonSchema["properties"] as? [String: Any])?["items"] as? [String: Any]
+        let itemDef = itemProps?["items"] as? [String: Any]
+        let required = Set(itemDef?["required"] as? [String] ?? [])
+        XCTAssertFalse(required.contains("scope"))
+        XCTAssertTrue(required.contains("actor"))
+        XCTAssertTrue(required.contains("responsibility"))
+        XCTAssertTrue(required.contains("category"))
+    }
+
+    func testCategoryRulesAndFilteredMarkdownExport() {
+        let rules = ProjectCategoryRules(
+            workKeywords: ProjectCategoryRules.parse("CompanyApp，Neo；data-report"),
+            personalKeywords: ProjectCategoryRules.parse("Vupilo, DaySpool\nYouTube")
+        )
+        XCTAssertEqual(rules.classify(project: "CompanyApp Release"), .work)
+        XCTAssertEqual(rules.classify(project: "Vupilo Player"), .personal)
+        XCTAssertEqual(rules.classify(project: "Unlisted", update: "Updated data-report queries"), .work)
+        XCTAssertEqual(rules.classify(project: "Misc", fallback: .personal), .personal)
+
+        let report = ReportContent(
+            items: [
+                .init(project: "CompanyApp", update: "Shipped release", status: .completed,
+                      evidenceIDs: ["e1"], actor: .agent, responsibility: .personalDelegated, category: .other,
+                      details: ["Verified installer"], timeHint: "10:00–12:00"),
+                .init(project: "DaySpool", update: "Improved UI badges", status: .completed,
+                      evidenceIDs: ["e2"], actor: .user, responsibility: .personalDirect, category: .other),
+                .init(project: "Industry News", update: "Browsed release notes", status: .observed,
+                      evidenceIDs: ["e3"], actor: .unknown, responsibility: .observed, category: .other,
+                      details: ["Checked changelog"])
+            ],
+            headline: "Mixed day",
+            overview: "Both work and personal progress.",
+            nextSteps: ["Follow up tomorrow"]
+        )
+        let period = ReportPeriod(kind: .day, start: Date(timeIntervalSince1970: 0),
+                                  end: Date(timeIntervalSince1970: 86_400))
+
+        let allMD = report.markdown(for: period, filter: .all, categoryRules: rules)
+        XCTAssertTrue(allMD.contains("[Work] [Delegated · Agent]"))
+        XCTAssertTrue(allMD.contains("[Personal] [Direct · You]"))
+        XCTAssertTrue(allMD.contains("## Background & Observed"))
+        XCTAssertTrue(allMD.contains("Checked changelog"))
+        XCTAssertTrue(allMD.contains("_Evidence: e3_"))
+
+        let workMD = report.markdown(for: period, filter: .work, categoryRules: rules)
+        XCTAssertTrue(workMD.contains("Daily Report · Work"))
+        XCTAssertTrue(workMD.contains("CompanyApp"))
+        XCTAssertFalse(workMD.contains("DaySpool"))
+        XCTAssertFalse(workMD.contains("Industry News"))
+    }
+
+    @MainActor
+    func testWeeklyAggregationForwardsStatusCategoryAndTimeHint() async throws {
+        let fake = try fixture(script: """
+            #!/bin/sh
+            while [ "$#" -gt 0 ]; do
+              case "$1" in --output-last-message) out="$2"; shift ;; esac
+              shift
+            done
+            prompt="$(cat)"
+            case "$prompt" in *"status=completed"*) ;; *) exit 81 ;; esac
+            case "$prompt" in *"category=work"*) ;; *) exit 82 ;; esac
+            case "$prompt" in *"14:00–15:30"*) ;; *) exit 83 ;; esac
+            case "$prompt" in *"Work / company projects"*) ;; *) exit 84 ;; esac
+            printf '%s' '{"headline":"Weekly recap","overview":"Shipped work item.","items":[{"project":"CompanyApp","update":"Completed weekly work.","details":["Merged PR"],"timeHint":"Mon","status":"completed","actor":"agent","responsibility":"personalDelegated","category":"work","evidenceIDs":["d1"]}],"nextSteps":[]}' > "$out"
+            """)
+        defer { try? FileManager.default.removeItem(at: fake.deletingLastPathComponent()) }
+        let store = try JournalStore(path: ":memory:")
+        let dayStart = Date(timeIntervalSince1970: 86_400)
+        let dayPeriod = ReportPeriod(kind: .day, start: dayStart, end: dayStart.addingTimeInterval(86_400))
+        let dayContent = ReportContent(items: [
+            .init(project: "CompanyApp", update: "Shipped release", status: .completed,
+                  evidenceIDs: ["d1"], actor: .agent, responsibility: .personalDelegated, category: .other,
+                  details: ["Merged PR"], timeHint: "14:00–15:30")
+        ])
+        try store.enqueue(dayPeriod)
+        try store.save(dayContent, for: dayPeriod)
+
+        let weekPeriod = ReportPeriod(kind: .week, start: dayStart, end: dayStart.addingTimeInterval(7 * 86_400))
+        let rules = ProjectCategoryRules(workKeywords: ["CompanyApp"], personalKeywords: ["DaySpool"])
+        let result = try await ReportGenerator(store: store, client: .init(executable: fake), categoryRules: rules)
+            .generate(period: weekPeriod, language: "English")
+        XCTAssertEqual(result.items.first?.category, .work)
+        XCTAssertEqual(result.items.first?.actor, .agent)
+    }
+
+    func testTimeBreakdownEngineClarificationsAndAssistantActions() throws {
+        let base = Date(timeIntervalSince1970: 1_766_000_000)
+        let interval = DateInterval(start: base, duration: 14 * 86_400)
+
+        var config = TimeAuditConfig.defaultConfig()
+        config.upsertRule(ClassificationRule(tagID: "work", matchType: .windowContains, pattern: "revision"))
+        config.upsertRule(ClassificationRule(tagID: "side-product", matchType: .windowContains, pattern: "Vupilo"))
+
+        let samples: [ActivitySample] = [
+            ActivitySample(start: base, end: base.addingTimeInterval(3600),
+                           bundleID: "com.t3tools.t3code", appName: "T3 Code", window: "revision / migrate service"),
+            ActivitySample(start: base.addingTimeInterval(3600), end: base.addingTimeInterval(5400),
+                           bundleID: "com.t3tools.t3code", appName: "T3 Code", window: "Vupilo / player polish"),
+            // Unclassified 30m project -> should surface in Clarifications Inbox
+            ActivitySample(start: base.addingTimeInterval(5400), end: base.addingTimeInterval(7200),
+                           bundleID: "com.t3tools.t3code", appName: "T3 Code", window: "myyt / youtube 运营"),
+            // Unclassified 25m black-box WeChat -> should surface as black-box card
+            ActivitySample(start: base.addingTimeInterval(13 * 86_400), end: base.addingTimeInterval(13 * 86_400 + 1500),
+                           bundleID: "com.tencent.xinWeChat", appName: "WeChat", window: "Weixin")
+        ]
+
+        let breakdown = TimeBreakdownEngine.compute(samples: samples, in: interval, config: config)
+        XCTAssertEqual(breakdown.totalSeconds, 8700, accuracy: 0.1)
+        XCTAssertEqual(breakdown.classifiedSeconds, 5400, accuracy: 0.1)
+        XCTAssertEqual(breakdown.unclassifiedSeconds, 3300, accuracy: 0.1)
+        XCTAssertEqual(breakdown.blackBoxSeconds, 1500, accuracy: 0.1)
+
+        let clarifications = ClarificationDetector.detect(samples: samples, in: interval, config: config)
+        XCTAssertEqual(clarifications.count, 2)
+        XCTAssertTrue(clarifications.contains { $0.kind == .unclassifiedProject && $0.suggestedPattern == "myyt" })
+        XCTAssertTrue(clarifications.contains { $0.kind == .blackBoxSession && $0.bundleID == "com.tencent.xinWeChat" })
+
+        // Apply Assistant actions: add rule for myyt, rename tag, add memory, add black-box time override
+        let iso = ISO8601DateFormatter()
+        let actions: [AssistantAction] = [
+            AssistantAction(type: .addRule, tagID: "side-growth", matchType: "windowContains", pattern: "myyt"),
+            AssistantAction(type: .renameTag, tagID: "work", tagName: "主业"),
+            AssistantAction(type: .addMemory, text: "Windows Neo release verification is delegated"),
+            AssistantAction(type: .addTimeOverride, tagID: "life", note: "Family chat",
+                            startISO: iso.string(from: base.addingTimeInterval(13 * 86_400)),
+                            endISO: iso.string(from: base.addingTimeInterval(13 * 86_400 + 1500)),
+                            bundleID: "com.tencent.xinWeChat")
+        ]
+        let applied = AssistantService.applyActions(actions, to: &config)
+        XCTAssertEqual(applied.count, 4)
+        XCTAssertEqual(config.tag(forID: "work")?.name, "主业")
+        XCTAssertEqual(config.memories.count, 1)
+
+        // After applying rules & override, 100% of samples are classified and inbox is clear
+        let afterBreakdown = TimeBreakdownEngine.compute(samples: samples, in: interval, config: config)
+        XCTAssertEqual(afterBreakdown.classifiedPercentage, 100)
+        XCTAssertEqual(ClarificationDetector.detect(samples: samples, in: interval, config: config).count, 0)
+
+        // Browser titles containing " / " still extract host domain (e.g. "Personal — Home / X · x.com/home" -> "x.com")
+        let safariSubject = ActivitySubjectExtractor.extract(
+            bundleID: "com.apple.Safari",
+            appName: "Safari",
+            window: "Personal — Home / X · x.com/home"
+        )
+        XCTAssertEqual(safariSubject.displayName, "x.com")
+        XCTAssertEqual(safariSubject.suggestedPattern, "x.com")
+
+        // App name matches default windowContains rule when window title is a media URL/filename
+        let vupiloSample = ActivitySample(
+            start: base, end: base.addingTimeInterval(600),
+            bundleID: "com.willsuo.vupilo", appName: "Vupilo", window: "al.flv.huya.com"
+        )
+        XCTAssertEqual(config.classify(sample: vupiloSample)?.id, "side-product")
+
+        // Multi-purpose container apps without a project/domain title stay black-box (never prompt an app-wide rule)
+        let bareT3 = ActivitySubjectExtractor.extract(
+            bundleID: "com.t3tools.t3code", appName: "T3 Code (Nightly)", window: "T3 Code (Nightly)"
+        )
+        XCTAssertTrue(bareT3.isBlackBox)
+
+        let safariNoURL = ActivitySubjectExtractor.extract(
+            bundleID: "com.apple.Safari", appName: "Safari", window: "Personal — Start Page"
+        )
+        XCTAssertTrue(safariNoURL.isBlackBox)
+
+        let safariOldX = ActivitySubjectExtractor.extract(
+            bundleID: "com.apple.Safari", appName: "Safari", window: "Personal — Home / X"
+        )
+        XCTAssertFalse(safariOldX.isBlackBox)
+        XCTAssertEqual(safariOldX.displayName, "X (Twitter)")
+    }
+
+    func testTitleAndURLEnrichmentPreservesURLAndExtractsDocumentAndOCRHints() throws {
+        // Long browser page titles must NEVER truncate the appended URL off the end
+        let longTweet = "Personal — " + String(repeating: "SwiftUI native desktop performance discussion ", count: 7)
+        let enriched = AccessibilityReader.enrichedWindowTitle(title: longTweet, browserURL: "x.com/ugur/status/123", maxLength: 240)
+        XCTAssertLessThanOrEqual(enriched.count, 240)
+        XCTAssertTrue(enriched.hasSuffix(" · x.com/ugur/status/123"))
+
+        // Scheme-less Chrome/Safari address bar URLs normalize cleanly while blocking internal schemes/searches
+        XCTAssertEqual(AccessibilityReader.cleanBrowserURL("x.com/home?tab=following"), "x.com/home")
+        XCTAssertEqual(AccessibilityReader.cleanBrowserURL("www.seller.goofish.com/item/123/"), "seller.goofish.com/item/123")
+        XCTAssertNil(AccessibilityReader.cleanBrowserURL("chrome://extensions"))
+        XCTAssertNil(AccessibilityReader.cleanBrowserURL("how to fix swift"))
+
+        // Finder / Preview / Editor file:// AXDocument labels decode cleanly
+        XCTAssertEqual(AccessibilityReader.cleanDocumentLabel("file:///Users/\(NSUserName())/Downloads"), "Downloads")
+        XCTAssertEqual(AccessibilityReader.cleanDocumentLabel("file:///Users/\(NSUserName())/Github/dayspool/Report.swift"), "dayspool / Report.swift")
+
+        // Structured OCR title fallback recovers project context for bare-title Electron views
+        let ocr = StructuredOCR(header: [], sidebar: ["Working"], main: ["What should we build in Bittorrent-macos?", "Describe your task"], secondary: [])
+        XCTAssertEqual(ScreenTextReader.extractTitleHint(from: ocr, appName: "T3 Code (Nightly)"), "Bittorrent-macos / New thread")
+
+        // Historical bare-title sessions in SQLite inherit child OCR/edit context for accurate classification
+        let store = try JournalStore(path: ":memory:")
+        let t0 = Date(timeIntervalSince1970: 1_766_200_000)
+        try store.insert(JournalEvent(id: "bare-t3", kind: .activity, start: t0, end: t0.addingTimeInterval(180),
+                                      bundleID: "com.t3tools.t3code", appName: "T3 Code (Nightly)", window: "T3 Code (Nightly)"))
+        try store.insert(JournalEvent(id: "bare-ocr", kind: .ocr, start: t0.addingTimeInterval(5), end: t0.addingTimeInterval(5),
+                                      bundleID: "com.t3tools.t3code", appName: "T3 Code (Nightly)", window: "T3 Code (Nightly)",
+                                      body: "Runs on aws-mac\nName\nsentry任务巡查和修复", sessionID: "bare-t3"))
+        let samples = try store.activitySamples(in: DateInterval(start: t0.addingTimeInterval(-60), duration: 600))
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertTrue(samples[0].contextHint?.contains("aws-mac") == true)
+
+        var cfg = TimeAuditConfig.defaultConfig()
+        cfg.upsertRule(ClassificationRule(tagID: "work", matchType: .windowContains, pattern: "aws-mac"))
+        XCTAssertEqual(cfg.classify(sample: samples[0])?.id, "work")
+    }
+
+    @MainActor
+    func testWeeklyTimeSnapshotDoesNotTruncatePast4000ActivityRows() async throws {
+        let store = try JournalStore(path: ":memory:")
+        let start = Date(timeIntervalSince1970: 1_766_000_000)
+        // Insert 4,200 short activity rows (each 10s -> total 42,000s)
+        var batch: [JournalEvent] = []
+        batch.reserveCapacity(4200)
+        for i in 0..<4200 {
+            let s = start.addingTimeInterval(Double(i * 15))
+            batch.append(JournalEvent(
+                id: "act-\(i)",
+                kind: .activity,
+                start: s,
+                end: s.addingTimeInterval(10),
+                bundleID: "com.t3tools.t3code",
+                appName: "T3 Code",
+                window: "Vupilo / session"
+            ))
+        }
+        try store.insertBatch(batch)
+        let interval = DateInterval(start: start, duration: 7 * 86_400)
+        let loaded = try store.activitySamples(in: interval)
+        XCTAssertEqual(loaded.count, 4200)
+
+        var config = TimeAuditConfig.defaultConfig()
+        config.upsertRule(ClassificationRule(tagID: "side-product", matchType: .windowContains, pattern: "Vupilo"))
+        let breakdown = TimeBreakdownEngine.compute(samples: loaded, in: interval, config: config)
+        XCTAssertEqual(breakdown.totalSeconds, 42_000, accuracy: 0.1)
+        XCTAssertEqual(breakdown.tagSlices.first?.tagID, "side-product")
+        XCTAssertEqual(breakdown.tagSlices.first?.seconds ?? 0, 42_000, accuracy: 0.1)
+    }
+
     private func fixture(script: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,

@@ -9,6 +9,8 @@ struct PreferencesView: View {
     @State private var showImportKeyField = false
     @State private var importKeyText = ""
     @State private var copiedSyncKey = false
+    @State private var showingRulesSheet = false
+    @State private var confirmingDuplicateAutoReports = false
 
     var body: some View {
         TabView {
@@ -122,8 +124,35 @@ struct PreferencesView: View {
         Form {
             Section("AI Provider") {
                 Toggle("Enable automatic AI reports", isOn: Binding(
-                    get: { model.codexEnabled }, set: model.setCodexEnabled
+                    get: { model.codexEnabled },
+                    set: { newValue in
+                        if newValue && !model.codexEnabled && model.activeRemoteAutoReportPeer != nil {
+                            confirmingDuplicateAutoReports = true
+                        } else {
+                            model.setCodexEnabled(newValue)
+                        }
+                    }
                 ))
+
+                if let remotePeer = model.activeRemoteAutoReportPeer {
+                    let providerSuffix = remotePeer.reportProviderLabel.map { " (\($0))" } ?? ""
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: model.codexEnabled ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                            .foregroundStyle(model.codexEnabled ? .orange : .secondary)
+                        Text(model.codexEnabled
+                             ? "Both this Mac and \(remotePeer.deviceName)\(providerSuffix) have automatic AI reports enabled. Turn it off on one Mac to avoid duplicate runs and report overwrites."
+                             : "\(remotePeer.deviceName)\(providerSuffix) is already generating automatic AI reports via Sync. Keeping it off on this Mac avoids duplicate runs.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if model.codexEnabled {
+                            Button("Turn Off Here") {
+                                model.setCodexEnabled(false)
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                }
 
                 Picker("Provider", selection: Binding(
                     get: { model.reportProviderKind },
@@ -293,9 +322,62 @@ struct PreferencesView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section("Project Classification & Time Audit") {
+                LabeledContent("Custom Tags & Rules") {
+                    HStack(spacing: 8) {
+                        Text("\(model.timeAuditConfig.tags.count) tags · \(model.timeAuditConfig.rules.count) rules · \(model.timeAuditConfig.memories.count) memories")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Manage…") {
+                            showingRulesSheet = true
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                LabeledContent("Quick Work Keywords") {
+                    TextField("Comma-separated keywords (e.g. CompanyApp, Q4 Roadmap, backend-api)",
+                              text: $model.reportWorkKeywords, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(2...3)
+                }
+
+                LabeledContent("Quick Personal Keywords") {
+                    TextField("Comma-separated keywords (e.g. SideProject, Blog, HomeLab)",
+                              text: $model.reportPersonalKeywords, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(2...3)
+                }
+
+                Text("Custom tags, rules, black-box overrides, and AI Assistant memories automatically sync across Macs via encrypted folder sync and power exact time breakdowns.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showingRulesSheet) {
+            TimeAuditRulesSheet(model: model)
+        }
+        .onAppear { model.refreshSyncPeers() }
+        .confirmationDialog(
+            "Another Mac Already Runs Automatic AI Reports",
+            isPresented: $confirmingDuplicateAutoReports
+        ) {
+            Button("Keep Off (Recommended)", role: .cancel) {}
+            Button("Enable on This Mac Anyway") {
+                model.setCodexEnabled(true)
+            }
+        } message: {
+            if let peer = model.activeRemoteAutoReportPeer {
+                Text("\(peer.deviceName) currently has automatic AI reports enabled and synced. Running automatic reports on two Macs at once can waste AI quota and overwrite fresher summaries.")
+            } else {
+                Text("Another synced Mac already has automatic AI reports enabled.")
+            }
+        }
         .onChange(of: model.reportLanguage) { model.saveReportSettings() }
+        .onChange(of: model.reportWorkKeywords) { model.saveProjectCategoryRules() }
+        .onChange(of: model.reportPersonalKeywords) { model.saveProjectCategoryRules() }
     }
 
     // MARK: - Sync Tab
@@ -475,6 +557,13 @@ struct PreferencesView: View {
                                         .font(.callout.weight(.medium))
                                     if peer.isCurrentDevice {
                                         StatusPill(text: "This Mac", tint: .blue)
+                                    }
+                                    if peer.autoReportsEnabled {
+                                        StatusPill(
+                                            text: peer.reportProviderLabel.map { "Auto Reports · \($0)" } ?? "Auto Reports",
+                                            icon: "sparkles",
+                                            tint: .indigo
+                                        )
                                     }
                                 }
                                 Text("Key \(peer.keyFingerprint) · updated \(peer.updatedAt.formatted(date: .abbreviated, time: .shortened))")

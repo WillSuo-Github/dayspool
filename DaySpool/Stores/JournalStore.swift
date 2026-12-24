@@ -95,6 +95,14 @@ final class JournalStore: @unchecked Sendable {
                     imported_at REAL NOT NULL,
                     PRIMARY KEY(device_id, chunk_name)
                 );
+                CREATE TABLE IF NOT EXISTS assistant_messages (
+                    id TEXT PRIMARY KEY,
+                    role TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    meta TEXT
+                );
+                CREATE INDEX IF NOT EXISTS assistant_messages_created ON assistant_messages(created_at);
                 """)
             let columns = Set(try query("PRAGMA table_info(events)", row: { Self.text($0, 1) }))
             if !columns.contains("meta") {
@@ -156,6 +164,14 @@ final class JournalStore: @unchecked Sendable {
         let now = max(Date(), end)
         try execute("UPDATE events SET body = ?, end = MAX(end, ?), updated_at = MAX(COALESCE(updated_at, 0), ?) WHERE id = ?",
                     [body, end, now, id])
+    }
+
+    func updateActivityWindow(_ id: String, window: String) throws {
+        let trimmed = window.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let now = Date()
+        try execute("UPDATE events SET window = ?, updated_at = MAX(COALESCE(updated_at, 0), ?) WHERE id = ? AND kind = 'activity'",
+                    [trimmed, now, id])
     }
 
     func recent(search: String = "", kind: EventKind? = nil, limit: Int = 350) throws -> [JournalEvent] {
@@ -221,6 +237,150 @@ final class JournalStore: @unchecked Sendable {
 
     func childEvents(forSessionID sessionID: String) throws -> [JournalEvent] {
         try query("SELECT * FROM events WHERE session = ? ORDER BY start ASC", [sessionID], row: Self.event)
+    }
+
+    /// Lightweight, unbounded projection of all activity sessions overlapping `interval`.
+    /// For bare/untitled sessions (duration >= 10s), also attaches a compact snippet from child OCR/edit
+    /// events so historical bare-title sessions can still be accurately classified instead of dropped.
+    func activitySamples(in interval: DateInterval) throws -> [ActivitySample] {
+        struct RawRow {
+            let id: String
+            let start: Date
+            let end: Date
+            let bundleID: String
+            let appName: String
+            let window: String
+        }
+        let rows = try query("""
+            SELECT id, start, end, bundle, app, window FROM events
+            WHERE kind = 'activity' AND start < ? AND (start >= ? OR end > ?)
+            ORDER BY start ASC
+            """, [interval.end, interval.start, interval.start]) { row -> RawRow? in
+            guard let id = Self.text(row, 0) else { return nil }
+            return RawRow(
+                id: id,
+                start: Self.date(row, 1),
+                end: Self.date(row, 2),
+                bundleID: Self.text(row, 3) ?? "",
+                appName: Self.text(row, 4) ?? "Unknown",
+                window: Self.text(row, 5) ?? ""
+            )
+        }
+
+        // Batch-fetch first child edit/OCR snippet only for bare-title sessions lasting >= 10s.
+        let bareIDs = rows.compactMap { row -> String? in
+            guard row.end.timeIntervalSince(row.start) >= 10,
+                  AccessibilityReader.isBareTitle(row.window, appName: row.appName) else { return nil }
+            return row.id
+        }
+        var contextBySession: [String: String] = [:]
+        if !bareIDs.isEmpty {
+            let chunkSize = 400
+            for startIdx in stride(from: 0, to: bareIDs.count, by: chunkSize) {
+                let slice = Array(bareIDs[startIdx..<min(startIdx + chunkSize, bareIDs.count)])
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ", ")
+                let childRows = try query("""
+                    SELECT session, kind, body FROM events
+                    WHERE session IN (\(placeholders)) AND kind IN ('edit', 'ocr') AND body != ''
+                    ORDER BY CASE kind WHEN 'edit' THEN 0 ELSE 1 END, start ASC
+                    """, slice) { row -> (String, String)? in
+                    guard let sid = Self.text(row, 0), let body = Self.text(row, 2) else { return nil }
+                    return (sid, String(body.prefix(240)))
+                }
+                for (sid, body) in childRows where contextBySession[sid] == nil {
+                    contextBySession[sid] = body
+                }
+            }
+        }
+
+        return rows.map { row in
+            ActivitySample(
+                start: row.start,
+                end: row.end,
+                bundleID: row.bundleID,
+                appName: row.appName,
+                window: row.window,
+                contextHint: contextBySession[row.id]
+            )
+        }
+    }
+
+    // MARK: - Time Audit Config & Assistant Messages
+
+    private static let timeAuditConfigKey = "time_audit_config_json"
+
+    func loadTimeAuditConfig() throws -> TimeAuditConfig {
+        guard let raw = try syncState(forKey: Self.timeAuditConfigKey),
+              let data = raw.data(using: .utf8) else {
+            return .defaultConfig()
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode(TimeAuditConfig.self, from: data)) ?? .defaultConfig()
+    }
+
+    func saveTimeAuditConfig(_ config: TimeAuditConfig) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let json = String(decoding: try encoder.encode(config), as: UTF8.self)
+        try setSyncState(json, forKey: Self.timeAuditConfigKey)
+    }
+
+    func loadAssistantMessages(limit: Int = 80) throws -> [AssistantChatMessage] {
+        let rows = try query("""
+            SELECT id, role, text, created_at, meta FROM assistant_messages
+            ORDER BY created_at DESC LIMIT ?
+            """, [limit]) { row -> AssistantChatMessage? in
+            guard let id = Self.text(row, 0),
+                  let roleStr = Self.text(row, 1),
+                  let role = AssistantChatMessage.Role(rawValue: roleStr),
+                  let text = Self.text(row, 2) else { return nil }
+            let createdAt = Self.date(row, 3)
+            var summaries: [String] = []
+            var followUps: [AssistantFollowUp] = []
+            if let metaStr = Self.text(row, 4), let data = metaStr.data(using: .utf8) {
+                struct Meta: Codable {
+                    let appliedSummaries: [String]?
+                    let followUps: [AssistantFollowUp]?
+                }
+                if let parsed = try? JSONDecoder().decode(Meta.self, from: data) {
+                    summaries = parsed.appliedSummaries ?? []
+                    followUps = parsed.followUps ?? []
+                }
+            }
+            return AssistantChatMessage(
+                id: id,
+                role: role,
+                text: text,
+                createdAt: createdAt,
+                appliedSummaries: summaries,
+                followUps: followUps
+            )
+        }
+        return rows.reversed()
+    }
+
+    func appendAssistantMessage(_ message: AssistantChatMessage) throws {
+        struct Meta: Codable {
+            let appliedSummaries: [String]
+            let followUps: [AssistantFollowUp]
+        }
+        let metaJSON: String?
+        if message.appliedSummaries.isEmpty && message.followUps.isEmpty {
+            metaJSON = nil
+        } else {
+            let data = try JSONEncoder().encode(Meta(appliedSummaries: message.appliedSummaries, followUps: message.followUps))
+            metaJSON = String(decoding: data, as: UTF8.self)
+        }
+        try execute("""
+            INSERT OR REPLACE INTO assistant_messages(id, role, text, created_at, meta)
+            VALUES (?, ?, ?, ?, ?)
+            """, [message.id, message.role.rawValue, message.text, message.createdAt, metaJSON])
+    }
+
+    func clearAssistantMessages() throws {
+        try execute("DELETE FROM assistant_messages")
     }
 
     func daySummary(for day: Date, calendar: Calendar) throws -> DaySummary {

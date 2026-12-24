@@ -13,7 +13,7 @@ struct JournalView: View {
     private var showsDateBar: Bool {
         switch model.activeSection {
         case .overview, .timeline, .files: true
-        case .reports: false
+        case .assistant, .reports: false
         }
     }
 
@@ -107,6 +107,12 @@ struct JournalView: View {
                 }
 
                 Section("AI Reports") {
+                    sidebarRow(
+                        .assistant,
+                        title: "Assistant",
+                        icon: "bubble.left.and.text.bubble.right",
+                        badge: model.clarifications.isEmpty ? nil : model.clarifications.count
+                    )
                     ForEach(ReportKind.activeCases) { kind in
                         let readyCount = model.reportList.filter { $0.period.kind == kind && $0.state == .ready }.count
                         sidebarRow(
@@ -126,17 +132,17 @@ struct JournalView: View {
         .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 250)
     }
 
-    private func sidebarRow(_ section: SidebarSection, title: String, icon: String, badge: Int?) -> some View {
+    private func sidebarRow(_ section: SidebarSection, title: String, icon: String, badge: Int?, badgeAccent: Bool = false) -> some View {
         HStack {
             Label(title, systemImage: icon)
             Spacer()
             if let badge {
                 Text("\(badge)")
-                    .font(.caption2.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.caption2.weight(badgeAccent ? .semibold : .medium).monospacedDigit())
+                    .foregroundStyle(badgeAccent ? .white : .secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
+                    .background(badgeAccent ? Color.orange : Color.primary.opacity(0.07), in: Capsule())
             }
         }
         .tag(section)
@@ -289,6 +295,8 @@ struct JournalView: View {
             timelineWorkspace(isFilesOnly: false)
         case .files:
             timelineWorkspace(isFilesOnly: true)
+        case .assistant:
+            AssistantView(model: model)
         case .reports(let kind):
             ReportsView(model: model, kind: kind, selectedID: $reportID)
         }

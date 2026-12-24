@@ -14,17 +14,29 @@ struct ReportGenerator {
     private let store: JournalStore
     private let client: any ReportSummarizingClient
     private let budgetBytes: Int
+    private let categoryRules: ProjectCategoryRules
+    private let auditConfig: TimeAuditConfig
 
-    init(store: JournalStore, client: any ReportSummarizingClient, budgetBytes: Int = ReportGenerator.defaultBudgetBytes) {
+    init(store: JournalStore, client: any ReportSummarizingClient,
+         budgetBytes: Int = ReportGenerator.defaultBudgetBytes,
+         categoryRules: ProjectCategoryRules = .empty,
+         auditConfig: TimeAuditConfig = .defaultConfig()) {
         self.store = store
         self.client = client
         self.budgetBytes = budgetBytes
+        self.categoryRules = categoryRules
+        self.auditConfig = auditConfig
     }
 
-    init(store: JournalStore, client: CodexCLI, budgetBytes: Int = ReportGenerator.defaultBudgetBytes) {
+    init(store: JournalStore, client: CodexCLI,
+         budgetBytes: Int = ReportGenerator.defaultBudgetBytes,
+         categoryRules: ProjectCategoryRules = .empty,
+         auditConfig: TimeAuditConfig = .defaultConfig()) {
         self.store = store
         self.client = client
         self.budgetBytes = budgetBytes
+        self.categoryRules = categoryRules
+        self.auditConfig = auditConfig
     }
 
     @MainActor
@@ -45,7 +57,10 @@ struct ReportGenerator {
                 }
                 var entries: [ReportInput] = []
                 for item in content.items {
-                    var line = "[\(child.period.label)] actor=\(item.actor.rawValue) responsibility=\(item.responsibility.rawValue) · \(item.project): \(item.update)"
+                    let effectiveCategory = item.effectiveCategory(using: categoryRules, auditConfig: auditConfig)
+                    let tagToken = item.effectiveTag(using: auditConfig, legacyRules: categoryRules).map { " tag=\($0.id)" } ?? ""
+                    let hint = item.timeHint.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
+                    var line = "[\(child.period.label)\(hint)] status=\(item.status.rawValue) category=\(effectiveCategory.rawValue)\(tagToken) actor=\(item.actor.rawValue) responsibility=\(item.responsibility.rawValue) · \(item.project): \(item.update)"
                     if let details = item.details, !details.isEmpty {
                         line += "\n  - " + details.prefix(6).joined(separator: "\n  - ")
                     }
@@ -112,8 +127,10 @@ struct ReportGenerator {
 
         let snapshot = buildTimeSnapshot(start: evidenceStart, end: period.end)
         let timeContext = formatTimeContext(snapshot)
-        let output = try await client.summarize(kind: period.kind, input: selected, language: language, timeContext: timeContext)
-        let validated = try Self.validate(output, allowed: Set(selected.flatMap(\.evidenceIDs)))
+        let output = try await client.summarize(kind: period.kind, input: selected, language: language,
+                                                timeContext: timeContext, categoryRules: categoryRules, auditConfig: auditConfig)
+        let validated = try Self.validate(output, allowed: Set(selected.flatMap(\.evidenceIDs)),
+                                          categoryRules: categoryRules, auditConfig: auditConfig)
         let containsFiles = selected.contains(where: \.includesFileEvidence)
         return ReportContent(
             items: validated.items,
@@ -191,7 +208,8 @@ struct ReportGenerator {
 
     private func buildTimeSnapshot(start: Date, end: Date) -> ReportContent.TimeSnapshot? {
         let interval = DateInterval(start: start, end: end)
-        guard let sessions = try? store.queryEvents(in: interval, kinds: [.activity], limit: 4000, offset: 0),
+        // Unbounded lightweight activity projection so multi-day/weekly reports are never truncated at 4000 rows.
+        guard let sessions = try? store.activitySamples(in: interval),
               !sessions.isEmpty else { return nil }
         var totalSeconds: TimeInterval = 0
         var firstStart: Date?
@@ -217,11 +235,19 @@ struct ReportGenerator {
             .sorted { $0.seconds > $1.seconds }
             .prefix(8)
             .map { ReportContent.AppSlice(appName: $0.name, bundleID: $0.bundle, seconds: $0.seconds) }
+        let breakdown = TimeBreakdownEngine.compute(
+            samples: sessions,
+            in: interval,
+            config: auditConfig,
+            legacyRules: categoryRules
+        )
         return ReportContent.TimeSnapshot(
             activeSeconds: totalSeconds,
             activeStart: firstStart,
             activeEnd: lastEnd,
-            topApps: Array(topApps)
+            topApps: Array(topApps),
+            tagBreakdown: breakdown.tagSlices.isEmpty ? nil : breakdown.tagSlices,
+            topProjects: breakdown.projectSlices.isEmpty ? nil : Array(breakdown.projectSlices.prefix(12))
         )
     }
 
@@ -229,15 +255,35 @@ struct ReportGenerator {
         guard let snapshot, snapshot.activeSeconds > 0 else { return nil }
         let mins = Int((snapshot.activeSeconds / 60).rounded())
         let durStr = mins >= 60 ? "\(mins / 60)h \(mins % 60)m" : "\(mins)m"
-        var parts = ["Total active time: \(durStr)"]
+        var lines: [String] = []
+        var header = ["Total active time: \(durStr)"]
         if let s = snapshot.activeStart, let e = snapshot.activeEnd {
-            parts.append("Active span: \(s.formatted(date: .omitted, time: .shortened))–\(e.formatted(date: .omitted, time: .shortened))")
+            header.append("Active span: \(s.formatted(date: .omitted, time: .shortened))–\(e.formatted(date: .omitted, time: .shortened))")
         }
         if !snapshot.topApps.isEmpty {
             let apps = snapshot.topApps.prefix(6).map { "\($0.appName) (\(Int(($0.seconds / 60).rounded()))m)" }.joined(separator: ", ")
-            parts.append("Top apps: \(apps)")
+            header.append("Top apps: \(apps)")
         }
-        return parts.joined(separator: " | ")
+        lines.append(header.joined(separator: " | "))
+        if let tags = snapshot.tagBreakdown, !tags.isEmpty {
+            let tagParts = tags.prefix(8).map { slice -> String in
+                let m = Int((slice.seconds / 60).rounded())
+                let d = m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
+                let pct = Int((slice.seconds / snapshot.activeSeconds * 100).rounded())
+                return "\(slice.tagName) \(d) (\(pct)%)"
+            }.joined(separator: ", ")
+            lines.append("Exact time by tag: \(tagParts)")
+        }
+        if let projects = snapshot.topProjects, !projects.isEmpty {
+            let projParts = projects.prefix(10).map { p -> String in
+                let m = Int((p.seconds / 60).rounded())
+                let d = m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
+                let tagNote = p.tagName.map { " [\($0)]" } ?? ""
+                return "\(p.displayName)\(tagNote) \(d)"
+            }.joined(separator: ", ")
+            lines.append("Exact top projects/windows: \(projParts)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static let credentialLine = try! NSRegularExpression(
@@ -252,7 +298,9 @@ struct ReportGenerator {
         }.joined(separator: "\n")
     }
 
-    static func validate(_ output: ReportContent, allowed: Set<String>) throws -> ReportContent {
+    static func validate(_ output: ReportContent, allowed: Set<String>,
+                         categoryRules: ProjectCategoryRules = .empty,
+                         auditConfig: TimeAuditConfig = .defaultConfig()) throws -> ReportContent {
         guard output.items.count <= 15 else { throw CodexCLI.Failure.invalidReport }
         let items = output.items.compactMap { item -> ReportContent.Item? in
             let ids = item.evidenceIDs.filter(allowed.contains)
@@ -269,14 +317,31 @@ struct ReportGenerator {
             let cleanProject = String(item.project.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
             let cleanUpdate = String(item.update.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1_200))
             let cleanEvidence = Array(ids.filter { seen.insert($0).inserted }.prefix(10))
+            let normalized = ReportContent.Item.normalizedAttribution(
+                actor: item.actor,
+                responsibility: item.responsibility,
+                status: item.status
+            )
+            let matchedTag = auditConfig.classifyReportItem(
+                project: cleanProject,
+                update: cleanUpdate,
+                explicitTagID: item.tagID,
+                legacyRules: categoryRules
+            )
+            let resolvedCategory = matchedTag?.category ?? categoryRules.classify(
+                project: cleanProject,
+                update: cleanUpdate,
+                fallback: item.category
+            )
             return ReportContent.Item(
                 project: cleanProject,
                 update: cleanUpdate,
-                status: item.status,
+                status: normalized.status,
                 evidenceIDs: cleanEvidence,
-                scope: item.scope,
-                actor: item.actor,
-                responsibility: item.responsibility,
+                actor: normalized.actor,
+                responsibility: normalized.responsibility,
+                category: resolvedCategory,
+                tagID: matchedTag?.id,
                 details: cleanDetails.isEmpty ? nil : Array(cleanDetails),
                 timeHint: (cleanHint?.isEmpty == false) ? String(cleanHint!.prefix(60)) : nil
             )

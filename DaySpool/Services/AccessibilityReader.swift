@@ -181,12 +181,28 @@ enum AccessibilityReader {
     }
 
     /// Strips scheme, query params, and fragments so only safe host + path is recorded.
+    /// Also accepts scheme-less host/path strings from Chrome/Safari address bars (e.g. `x.com/home`).
     static func cleanBrowserURL(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
+        guard !trimmed.isEmpty, !trimmed.contains(" "), !trimmed.contains("\n") else { return nil }
+        let lower = trimmed.lowercased()
+        let blockedSchemes = ["chrome://", "about:", "edge://", "brave://", "arc://", "safari-", "file://", "data:", "javascript:"]
+        if blockedSchemes.contains(where: { lower.hasPrefix($0) }) { return nil }
+
+        let candidate: String
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            candidate = trimmed
+        } else if !lower.contains("://"), trimmed.contains(".") {
+            candidate = "https://" + trimmed
+        } else {
+            return nil
+        }
+
+        guard let url = URL(string: candidate),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              var host = url.host?.lowercased(), !host.isEmpty else {
+              var host = url.host?.lowercased(), !host.isEmpty,
+              host.contains(".") else {
             return nil
         }
         if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
@@ -197,25 +213,60 @@ enum AccessibilityReader {
         return combined.count > 72 ? String(combined.prefix(72)) + "…" : combined
     }
 
-    static func enrichedWindowTitle(title: String, browserURL: String?) -> String {
-        guard let browserURL, !browserURL.isEmpty else { return title }
-        if title.isEmpty { return browserURL }
-        if title.localizedCaseInsensitiveContains(browserURL) { return title }
+    /// Combines a browser window title with its cleaned URL while guaranteeing the URL suffix
+    /// is never truncated off when the page title is long (e.g. long X posts or YouTube titles).
+    static func enrichedWindowTitle(title: String, browserURL: String?, maxLength: Int = 240) -> String {
+        guard let browserURL, !browserURL.isEmpty else {
+            return title.count > maxLength ? String(title.prefix(max(1, maxLength - 1))) + "…" : title
+        }
+        if title.isEmpty { return String(browserURL.prefix(maxLength)) }
+        if title.localizedCaseInsensitiveContains(browserURL) {
+            return title.count > maxLength ? String(title.prefix(max(1, maxLength - 1))) + "…" : title
+        }
         if let host = browserURL.split(separator: "/").first,
            browserURL == String(host),
            title.localizedCaseInsensitiveContains(String(host)) {
-            return title
+            return title.count > maxLength ? String(title.prefix(max(1, maxLength - 1))) + "…" : title
         }
-        return "\(title) · \(browserURL)"
+        let suffix = " · \(browserURL)"
+        if title.count + suffix.count <= maxLength {
+            return title + suffix
+        }
+        let availableTitleChars = maxLength - suffix.count - 1
+        guard availableTitleChars >= 12 else {
+            return String(browserURL.prefix(maxLength))
+        }
+        return String(title.prefix(availableTitleChars)).trimmingCharacters(in: .whitespacesAndNewlines) + "…" + suffix
     }
 
-    /// Fallback using CoreGraphics on-screen window metadata when AX returns no window or an empty title
-    /// (common in Zoom, Countly, TestFlight, ChatGPT, and custom-chrome SwiftUI/Electron panels).
-    static func topVisibleWindow(pid: pid_t) -> FocusedWindow? {
+    private static let bareGenericTitles: Set<String> = [
+        "weixin", "wechat", "微信", "chatgpt", "dot",
+        "t3 code", "t3 code (nightly)", "t3 code (beta)",
+        "safari", "chrome", "google chrome", "finder", "mail",
+        "antigravity", "terminal", "iterm2", "window", "untitled"
+    ]
+
+    /// Returns true when a window title carries no project/document/conversation context
+    /// (empty, identical to the app name, or a bare generic app label).
+    static func isBareTitle(_ title: String, appName: String?) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let lower = trimmed.lowercased()
+        if let appName, !appName.isEmpty, lower == appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            return true
+        }
+        return bareGenericTitles.contains(lower)
+    }
+
+    /// Fallback using CoreGraphics on-screen window metadata when AX returns no window or a bare/empty title.
+    /// Scores all layer-0 windows so untitled helper bars (e.g. Chrome's 1439x89 overlay or Safari panels)
+    /// never mask the real titled main window behind them.
+    static func topVisibleWindow(pid: pid_t, matchingFrame: CGRect? = nil, appName: String? = nil) -> FocusedWindow? {
         guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
-        for entry in rawList {
+        var best: (window: FocusedWindow, score: Int)?
+        for (index, entry) in rawList.enumerated() {
             guard let ownerPID = entry[kCGWindowOwnerPID as String] as? Int32, ownerPID == pid else { continue }
             let layer = entry[kCGWindowLayer as String] as? Int ?? 0
             guard layer == 0 else { continue }
@@ -225,12 +276,29 @@ enum AccessibilityReader {
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
                   bounds.width >= 80, bounds.height >= 60 else { continue }
             let title = (entry[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return FocusedWindow(title: title, frame: bounds)
+
+            var score = max(0, 40 - index)
+            if !title.isEmpty {
+                score += isBareTitle(title, appName: appName) ? 60 : 220
+            }
+            if bounds.width >= 240 && bounds.height >= 160 {
+                score += 50
+            }
+            if let target = matchingFrame {
+                let close = abs(bounds.origin.x - target.origin.x) <= 24 &&
+                    abs(bounds.origin.y - target.origin.y) <= 24 &&
+                    abs(bounds.width - target.width) <= 32 &&
+                    abs(bounds.height - target.height) <= 32
+                if close { score += 160 }
+            }
+            if best == nil || score > best!.score {
+                best = (FocusedWindow(title: title, frame: bounds), score)
+            }
         }
-        return nil
+        return best?.window
     }
 
-    static func focus(pid: pid_t, bundleID: String? = nil, includeBrowserURL: Bool = false) -> FocusSnapshot? {
+    static func focus(pid: pid_t, bundleID: String? = nil, appName: String? = nil, includeBrowserURL: Bool = false) -> FocusSnapshot? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.30)
         ensureAccessibilityEnabled(app: app, pid: pid, bundleID: bundleID)
@@ -246,12 +314,31 @@ enum AccessibilityReader {
                CFGetTypeID(size) == AXValueGetTypeID(),
                AXValueGetValue(position as! AXValue, .cgPoint, &origin),
                AXValueGetValue(size as! AXValue, .cgSize, &bounds), bounds.width > 0, bounds.height > 0 {
-                let title = axTitle.isEmpty ? (topVisibleWindow(pid: pid)?.title ?? "") : axTitle
-                resolvedWindow = FocusedWindow(title: title, frame: CGRect(origin: origin, size: bounds))
+                let rect = CGRect(origin: origin, size: bounds)
+                var title = axTitle
+                if isBareTitle(title, appName: appName) {
+                    if let better = resolveRichWindowTitle(
+                        app: app, axWindow: axWindow, windowFrame: rect,
+                        pid: pid, appName: appName, bundleID: bundleID
+                    ) {
+                        title = better
+                    }
+                }
+                resolvedWindow = FocusedWindow(title: title, frame: rect)
             }
         }
         if resolvedWindow == nil {
-            resolvedWindow = topVisibleWindow(pid: pid)
+            if let cg = topVisibleWindow(pid: pid, appName: appName) {
+                var title = cg.title
+                if isBareTitle(title, appName: appName),
+                   let better = resolveRichWindowTitle(
+                       app: app, axWindow: axWindow, windowFrame: cg.frame,
+                       pid: pid, appName: appName, bundleID: bundleID
+                   ) {
+                    title = better
+                }
+                resolvedWindow = FocusedWindow(title: title, frame: cg.frame)
+            }
         }
         guard let frame = resolvedWindow else { return nil }
 
@@ -285,6 +372,138 @@ enum AccessibilityReader {
         return FocusSnapshot(window: frame, element: field, role: role, subrole: subrole, fieldHint: fieldHint, browserURL: browserURL)
     }
 
+    /// Resolves a meaningful window title when `kAXTitleAttribute` is empty or just the bare app name.
+    /// Checks (1) `AXDocument` file path (Finder, Preview, Xcode), (2) CGWindow titled window,
+    /// (3) `AXWindows` standard titled window (e.g. ChatGPT main window behind floating popover),
+    /// and (4) top-bar AX heading / `AXWebArea` title (e.g. T3 Code New Thread/Automations, WeChat, ChatGPT).
+    private static func resolveRichWindowTitle(
+        app: AXUIElement,
+        axWindow: AXUIElement?,
+        windowFrame: CGRect,
+        pid: pid_t,
+        appName: String?,
+        bundleID: String?
+    ) -> String? {
+        if let axWindow, let docLabel = readDocumentLabel(from: axWindow), !isBareTitle(docLabel, appName: appName) {
+            return docLabel
+        }
+        if let cg = topVisibleWindow(pid: pid, matchingFrame: windowFrame, appName: appName),
+           !isBareTitle(cg.title, appName: appName) {
+            return cg.title
+        }
+        if let axWindows = value(app, kAXWindowsAttribute) as? [AXUIElement] {
+            for candidate in axWindows.prefix(8) {
+                let t = (value(candidate, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !isBareTitle(t, appName: appName) {
+                    let subrole = value(candidate, kAXSubroleAttribute) as? String
+                    if subrole == (kAXStandardWindowSubrole as String) || subrole == nil {
+                        return t
+                    }
+                }
+                if let docLabel = readDocumentLabel(from: candidate), !isBareTitle(docLabel, appName: appName) {
+                    return docLabel
+                }
+            }
+        }
+        if let axWindow, !isBrowser(bundleID: bundleID) {
+            var visited = 0
+            if let header = walkForHeaderTitle(axWindow, windowFrame: windowFrame, appName: appName, depth: 0, visited: &visited) {
+                return header
+            }
+        }
+        return nil
+    }
+
+    static func readDocumentLabel(from window: AXUIElement) -> String? {
+        guard let raw = value(window, kAXDocumentAttribute) as? String, !raw.isEmpty else { return nil }
+        return cleanDocumentLabel(raw)
+    }
+
+    static func cleanDocumentLabel(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("file://"),
+              let url = URL(string: trimmed) else { return nil }
+        let path = url.path
+        guard !path.isEmpty, path != "/" else { return nil }
+        let components = url.pathComponents.filter { $0 != "/" }
+        guard let last = components.last, !last.isEmpty else { return nil }
+        if components.count >= 2 {
+            let parent = components[components.count - 2]
+            if parent != "Users" && parent != NSUserName() && !parent.isEmpty {
+                return "\(parent) / \(last)"
+            }
+        }
+        return last
+    }
+
+    private static let ignoredHeaderTokens: Set<String> = [
+        "search", "new chat", "chats", "new thread", "working", "pinned", "threads",
+        "all inboxes", "inbox", "back", "forward", "settings", "preferences",
+        "close", "minimize", "zoom", "file", "edit", "view", "window", "help",
+        "nightly", "beta", "t3 code", "weixin", "wechat", "chatgpt", "dot",
+        "no project", "done", "today", "yesterday", "messages", "contacts"
+    ]
+
+    private static func walkForHeaderTitle(
+        _ el: AXUIElement,
+        windowFrame: CGRect,
+        appName: String?,
+        depth: Int,
+        visited: inout Int
+    ) -> String? {
+        guard depth <= 9, visited < 90 else { return nil }
+        visited += 1
+        let role = value(el, kAXRoleAttribute) as? String ?? ""
+
+        // Electron / WebView document title often carries the live view title even when NSWindow.title is bare.
+        if role == "AXWebArea" {
+            let webTitle = (value(el, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !webTitle.isEmpty, !isBareTitle(webTitle, appName: appName),
+               !ignoredHeaderTokens.contains(webTitle.lowercased()),
+               webTitle.count >= 2 {
+                return String(webTitle.prefix(90))
+            }
+        }
+
+        if role == "AXHeading" || role == (kAXStaticTextRole as String) {
+            let rawText = (value(el, kAXTitleAttribute) as? String)
+                ?? (value(el, kAXValueAttribute) as? String)
+                ?? ""
+            let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.count >= 2 && text.count <= 90,
+               !isBareTitle(text, appName: appName),
+               !ignoredHeaderTokens.contains(text.lowercased()),
+               !looksLikeShortTimestampOrCounter(text) {
+                if role == "AXHeading" {
+                    return text
+                }
+                // For AXStaticText, only accept elements in the top header bar (top 115pt of window).
+                if let pos = value(el, kAXPositionAttribute), CFGetTypeID(pos) == AXValueGetTypeID() {
+                    var pt = CGPoint.zero
+                    if AXValueGetValue(pos as! AXValue, .cgPoint, &pt),
+                       pt.y >= windowFrame.minY - 8 && pt.y <= windowFrame.minY + 115 {
+                        return text
+                    }
+                }
+            }
+        }
+
+        guard let children = value(el, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+        for child in children.prefix(14) {
+            if let hit = walkForHeaderTitle(child, windowFrame: windowFrame, appName: appName, depth: depth + 1, visited: &visited) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private static func looksLikeShortTimestampOrCounter(_ text: String) -> Bool {
+        if text.count <= 6, text.allSatisfy({ $0.isNumber || $0 == ":" || $0 == "m" || $0 == "h" || $0 == "s" || $0 == "d" || $0 == " " || $0 == "%" }) {
+            return true
+        }
+        return false
+    }
+
     private static func readBrowserURL(from window: AXUIElement) -> String? {
         if let doc = value(window, kAXDocumentAttribute) as? String, doc.hasPrefix("http") {
             return doc
@@ -294,8 +513,11 @@ enum AccessibilityReader {
     }
 
     private static func walkForBrowserURL(_ el: AXUIElement, depth: Int, visited: inout Int) -> String? {
-        guard depth <= 6, visited < 40 else { return nil }
+        guard depth <= 10, visited < 140 else { return nil }
         visited += 1
+        let role = value(el, kAXRoleAttribute) as? String ?? ""
+        if role == "AXMenuBar" || role == "AXMenu" { return nil }
+
         if let raw = value(el, "AXURL") {
             if let url = raw as? URL, (url.scheme == "http" || url.scheme == "https") {
                 return url.absoluteString
@@ -304,8 +526,32 @@ enum AccessibilityReader {
                 return str
             }
         }
+
+        // Chrome & Safari expose the active tab URL in the address bar AXTextField's AXValue.
+        if role == (kAXTextFieldRole as String) {
+            let hint = [
+                value(el, kAXDescriptionAttribute) as? String,
+                value(el, kAXTitleAttribute) as? String,
+                value(el, kAXIdentifierAttribute) as? String
+            ].compactMap { $0 }.joined(separator: " ").lowercased()
+            let addressMarkers = ["address", "omnibox", "smart search", "web_browser_address", "location", "地址"]
+            if addressMarkers.contains(where: { hint.contains($0) }),
+               let val = value(el, kAXValueAttribute) as? String,
+               cleanBrowserURL(val) != nil {
+                return val
+            }
+        }
+
         guard let children = value(el, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
-        for child in children.prefix(10) {
+        // Prioritize toolbar and web area containers before tab buttons so huge tab strips don't starve URL lookup.
+        let prioritized = children.prefix(18).sorted { lhs, rhs in
+            let r1 = value(lhs, kAXRoleAttribute) as? String ?? ""
+            let r2 = value(rhs, kAXRoleAttribute) as? String ?? ""
+            let p1 = (r1 == "AXToolbar" || r1 == "AXWebArea" || r1 == "AXTextField") ? 0 : (r1 == "AXTabGroup" ? 2 : 1)
+            let p2 = (r2 == "AXToolbar" || r2 == "AXWebArea" || r2 == "AXTextField") ? 0 : (r2 == "AXTabGroup" ? 2 : 1)
+            return p1 < p2
+        }
+        for child in prioritized {
             if let hit = walkForBrowserURL(child, depth: depth + 1, visited: &visited) {
                 return hit
             }
