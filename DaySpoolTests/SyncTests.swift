@@ -373,6 +373,21 @@ final class SyncTests: XCTestCase {
         let mergedA = try storeA.loadTimeAuditConfig()
         XCTAssertTrue(mergedA.rules.contains { $0.pattern == "TRON" && $0.tagID == "work" })
         XCTAssertTrue(mergedA.rules.contains { $0.pattern == "myyt" && $0.tagID == "side-growth" })
+
+        // Synced summary host & report language LWW handoff across Macs
+        var hostUpdate = mergedA
+        hostUpdate.summaryHostDeviceID = "mac-b"
+        hostUpdate.summaryHostUpdatedAt = Date(timeIntervalSince1970: 1_800_000_010)
+        hostUpdate.reportLanguage = "Simplified Chinese"
+        hostUpdate.reportLanguageUpdatedAt = Date(timeIntervalSince1970: 1_800_000_010)
+        try storeA.saveTimeAuditConfig(hostUpdate)
+
+        _ = try SyncEngine.sync(store: storeA, config: SyncConfig(folderURL: root, key: key))
+        let resB2 = try SyncEngine.sync(store: storeB, config: SyncConfig(folderURL: root, key: key))
+        XCTAssertTrue(resB2.importedAuditConfig)
+        let syncedB = try storeB.loadTimeAuditConfig()
+        XCTAssertEqual(syncedB.summaryHostDeviceID, "mac-b")
+        XCTAssertEqual(syncedB.reportLanguage, "Simplified Chinese")
     }
 
     func testDeviceManifestAdvertisesAutoReportsPeerStatus() throws {

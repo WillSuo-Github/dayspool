@@ -4,153 +4,158 @@ import SwiftUI
 struct WelcomeView: View {
     let model: DaySpoolModel
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showEntrance = false
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 26) {
-                // Hero
+            VStack(spacing: 28) {
+                // Editorial Hero
                 VStack(spacing: 12) {
                     if let appIcon = NSApp.applicationIconImage {
                         Image(nsImage: appIcon)
                             .resizable()
                             .interpolation(.high)
                             .aspectRatio(contentMode: .fit)
-                            .frame(width: 88, height: 88)
+                            .frame(width: 84, height: 84)
+                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 14, y: 6)
                     } else {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color(red: 0.24, green: 0.48, blue: 0.96), Color(red: 0.45, green: 0.34, blue: 0.92)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                                .frame(width: 72, height: 72)
-                                .shadow(color: Color.accentColor.opacity(0.28), radius: 14, y: 6)
-
-                            Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
-                                .font(.system(size: 32, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
+                        DaySpoolIconTile(systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90", size: .large)
                     }
 
-                    Text("Welcome to DaySpool")
-                        .font(.largeTitle.weight(.bold))
+                    Text("PRIVATE MAC JOURNAL")
+                        .font(.dayspool(size: 10.5, weight: .semibold))
+                        .tracking(1.4)
+                        .foregroundStyle(.secondary)
 
-                    Text("Your Mac's day, organized locally and ready to revisit.")
-                        .font(.title3)
+                    Text("Welcome to DaySpool")
+                        .font(.dayspool(size: 32, weight: .bold))
+                        .tracking(-0.7)
+
+                    Text("Your Mac’s day, organized locally and ready to revisit.")
+                        .font(.dayspool(size: 16, weight: .regular))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
-                .padding(.top, 12)
+                .padding(.top, 16)
+                .staggeredCardEntrance(isShowing: showEntrance, index: 0)
 
                 // Feature Grid
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
                     featureCard(
                         icon: "chart.bar.xaxis",
-                        tint: EventKind.activity.tint,
                         title: "Daily Overview & Rhythm",
-                        description: "See where your time goes across apps, hourly activity charts, and searchable sessions."
+                        description: "See where your time goes across apps, hourly rhythm charts, and searchable sessions."
                     )
+                    .staggeredCardEntrance(isShowing: showEntrance, index: 1)
+
                     featureCard(
                         icon: "character.cursor.ibeam",
-                        tint: EventKind.edit.tint,
                         title: "Context-Aware Text Edits",
-                        description: "Optionally capture observed text changes in supported apps. Password fields are always skipped."
+                        description: "Optionally capture text changes in supported apps. Password fields are always skipped."
                     )
+                    .staggeredCardEntrance(isShowing: showEntrance, index: 2)
+
                     featureCard(
                         icon: "text.viewfinder",
-                        tint: EventKind.ocr.tint,
                         title: "Optional OCR & File Monitor",
-                        description: "Opt into on-device window OCR or disk file activity whenever you want deeper recall."
+                        description: "Opt into in-memory window OCR or disk file activity whenever you want deeper recall."
                     )
+                    .staggeredCardEntrance(isShowing: showEntrance, index: 3)
+
                     featureCard(
                         icon: "sparkles",
-                        tint: EventKind.file.tint,
                         title: "Traceable AI Reports",
-                        description: "Connect Codex CLI to turn hours, days, and weeks into clean summaries linked to real sources."
+                        description: "Connect your local CLI or model provider to turn days and weeks into cited summaries."
                     )
+                    .staggeredCardEntrance(isShowing: showEntrance, index: 4)
                 }
 
                 // Live Permission Strip
-                SurfaceCard(padding: 14) {
-                    HStack(spacing: 12) {
-                        Image(systemName: model.accessibilityGranted ? "checkmark.shield.fill" : "hand.raised.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(model.accessibilityGranted ? .green : .orange)
+                SurfaceCard(padding: 16, cornerRadius: DaySpoolRadius.card) {
+                    HStack(spacing: 14) {
+                        DaySpoolIconTile(
+                            systemImage: model.accessibilityGranted ? "checkmark.shield" : "hand.raised",
+                            tint: model.accessibilityGranted ? DaySpoolPalette.recordingEmerald : DaySpoolPalette.warmAmber,
+                            size: .regular,
+                            usesSemanticTint: !model.accessibilityGranted
+                        )
                         VStack(alignment: .leading, spacing: 2) {
                             Text(AccessibilityReader.permissionName)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.dayspool(size: 13.5, weight: .semibold))
                             Text(model.accessibilityGranted
                                  ? "Granted — DaySpool can record window titles and text edits."
                                  : "Recommended for window titles and text edits. App tracking works even without it.")
-                                .font(.caption)
+                                .font(.dayspool(size: 12))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
                         if !model.accessibilityGranted {
                             Button("Grant Access") { model.requestAccessibility() }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(DaySpoolSecondaryPillButtonStyle())
                                 .controlSize(.small)
                         } else {
-                            StatusPill(text: "Granted", icon: "checkmark", tint: .green)
+                            StatusPill(text: "Granted", tone: .active)
                         }
                     }
                 }
+                .staggeredCardEntrance(isShowing: showEntrance, index: 5)
 
                 if let error = model.captureError {
                     Text(error)
                         .font(.callout)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(DaySpoolPalette.destructiveInk(for: colorScheme))
                 }
 
                 // CTA Row
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     HStack(spacing: 12) {
                         Button {
                             model.acceptCapture()
                         } label: {
                             Label("Start Recording", systemImage: "record.circle")
-                                .font(.headline)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(DaySpoolPrimaryPillButtonStyle())
                         .controlSize(.large)
                         .keyboardShortcut(.defaultAction)
 
                         Button("Customize Settings") {
                             openSettings()
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(DaySpoolSecondaryPillButtonStyle())
                         .controlSize(.large)
                     }
 
                     Label("100% local SQLite storage · Pause or exclude any app anytime from the menu bar", systemImage: "lock.shield")
-                        .font(.caption)
+                        .font(.dayspool(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
+                .staggeredCardEntrance(isShowing: showEntrance, index: 6)
             }
             .padding(36)
-            .frame(maxWidth: 680)
+            .frame(maxWidth: 700)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DaySpoolPalette.canvasBackground(for: colorScheme).ignoresSafeArea())
         .onAppear(perform: model.refreshPermissions)
+        .task {
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return }
+            showEntrance = true
+        }
     }
 
-    private func featureCard(icon: String, tint: Color, title: String, description: String) -> some View {
-        SurfaceCard(padding: 16, cornerRadius: 12) {
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: icon)
-                    .font(.title2)
-                    .foregroundStyle(tint)
+    private func featureCard(icon: String, title: String, description: String) -> some View {
+        SurfaceCard(padding: 18, cornerRadius: DaySpoolRadius.card) {
+            VStack(alignment: .leading, spacing: 10) {
+                DaySpoolIconTile(systemImage: icon, size: .regular)
                 Text(title)
-                    .font(.headline)
+                    .font(.dayspool(size: 14, weight: .semibold))
+                    .tracking(-0.15)
                 Text(description)
-                    .font(.caption)
+                    .font(.dayspool(size: 12))
                     .foregroundStyle(.secondary)
+                    .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

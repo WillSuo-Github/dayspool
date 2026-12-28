@@ -174,6 +174,7 @@ final class DaySpoolModel {
     @ObservationIgnored private var nextQueueScan = Date.distantPast
     @ObservationIgnored private var nextCodexAttempt = Date.distantPast
     @ObservationIgnored private var nextSyncAt = Date.distantPast
+    @ObservationIgnored private var statusMessageIsTransientDBError = false
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var codexSince: Date?
     @ObservationIgnored private var currentLimit = 200
@@ -358,7 +359,10 @@ final class DaySpoolModel {
     }
 
     func dismissCaptureError() { captureError = nil }
-    func dismissStatusMessage() { statusMessage = nil }
+    func dismissStatusMessage() {
+        statusMessage = nil
+        statusMessageIsTransientDBError = false
+    }
 
     // MARK: - Capture & Permissions
     func acceptCapture() {
@@ -566,13 +570,71 @@ final class DaySpoolModel {
         saveReportSettings()
     }
 
-    func setCodexEnabled(_ enabled: Bool) {
-        if enabled && !codexEnabled { codexSince = Date() }
-        codexEnabled = enabled
-        saveReportSettings()
-        if syncEnabled {
-            syncNow(forceExport: false)
+    /// Sets which Mac is the sole automatic scheduled summary host across synced Macs (`nil` = Off).
+    /// Automatically syncs to peers so the previous host stands down and the chosen host takes over.
+    func setSummaryHost(deviceID: String?) {
+        let becomingLocalHost = (deviceID == localDeviceID)
+        let wasLocalHost = codexEnabled
+
+        if becomingLocalHost && !wasLocalHost {
+            // Avoid truncating an already-started day/week when taking over host duties in a synced workspace.
+            codexSince = isMultiDeviceSyncActive ? nil : calendar.startOfDay(for: Date())
         }
+        codexEnabled = becomingLocalHost
+        persistReportSettings()
+        if !becomingLocalHost {
+            cancelJob()
+        }
+
+        var updated = timeAuditConfig
+        updated.summaryHostDeviceID = deviceID
+        updated.summaryHostUpdatedAt = Date()
+        updated.updatedAt = Date()
+        persistTimeAuditConfig(updated, debounceAnalytics: false)
+
+        if becomingLocalHost {
+            retryReports()
+        } else if syncEnabled {
+            syncNow(forceExport: true)
+        }
+    }
+
+    func setCodexEnabled(_ enabled: Bool) {
+        setSummaryHost(deviceID: enabled ? localDeviceID : nil)
+    }
+
+    func setReportLanguage(_ language: String) {
+        guard reportLanguage != language else { return }
+        reportLanguage = language
+        defaults.set(language, forKey: "reportLanguage")
+        var updated = timeAuditConfig
+        updated.reportLanguage = language
+        updated.reportLanguageUpdatedAt = Date()
+        updated.updatedAt = Date()
+        persistTimeAuditConfig(updated, debounceAnalytics: false)
+    }
+
+    var isMultiDeviceSyncActive: Bool {
+        syncEnabled && syncIncludeReports && syncPeers.filter(\.keyMatches).count > 1
+    }
+
+    /// The synced device ID selected as the automatic summary host (`nil` = Off).
+    var summaryHostDeviceID: String? {
+        if timeAuditConfig.summaryHostUpdatedAt != nil {
+            return timeAuditConfig.summaryHostDeviceID
+        }
+        if codexEnabled { return localDeviceID }
+        return activeRemoteAutoReportPeer?.deviceID
+    }
+
+    /// Returns another synced Mac that currently handles scheduled automatic AI reports.
+    var remoteSummaryHostPeer: SyncPeerInfo? {
+        guard syncEnabled, syncIncludeReports else { return nil }
+        if timeAuditConfig.summaryHostUpdatedAt != nil {
+            guard let hostID = timeAuditConfig.summaryHostDeviceID, hostID != localDeviceID else { return nil }
+            return syncPeers.first { $0.deviceID == hostID && $0.keyMatches }
+        }
+        return activeRemoteAutoReportPeer
     }
 
     /// Returns another synced Mac that currently advertises automatic AI reports enabled
@@ -582,6 +644,30 @@ final class DaySpoolModel {
         let staleCutoff = Date().addingTimeInterval(-14 * 86_400)
         return syncPeers.first {
             !$0.isCurrentDevice && $0.keyMatches && $0.autoReportsEnabled && $0.updatedAt >= staleCutoff
+        }
+    }
+
+    /// Reconciles local `codexEnabled` and `reportLanguage` with authoritative synced workspace settings.
+    private func applySyncedWorkspaceSettings(from config: TimeAuditConfig) {
+        if config.summaryHostUpdatedAt != nil {
+            let shouldBeHost = (config.summaryHostDeviceID == localDeviceID)
+            if shouldBeHost != codexEnabled {
+                if shouldBeHost {
+                    codexSince = nil
+                } else {
+                    cancelJob()
+                }
+                codexEnabled = shouldBeHost
+                persistReportSettings()
+                if shouldBeHost {
+                    nextQueueScan = .distantPast
+                    nextCodexAttempt = .distantPast
+                }
+            }
+        }
+        if let syncedLang = config.reportLanguage, !syncedLang.isEmpty, syncedLang != reportLanguage {
+            reportLanguage = syncedLang
+            defaults.set(syncedLang, forKey: "reportLanguage")
         }
     }
 
@@ -630,12 +716,28 @@ final class DaySpoolModel {
         guard let store else { return }
         do {
             var loaded = try store.loadTimeAuditConfig()
+            var changed = false
             let legacy = projectCategoryRules
             if loaded.rules.isEmpty && !legacy.isEmpty {
                 loaded.seedFromLegacyKeywordsIfEmpty(legacy)
+                changed = true
+            }
+            // Seed synced summary host from the currently active host Mac once so peers stay in lockstep.
+            if loaded.summaryHostUpdatedAt == nil && codexEnabled {
+                loaded.summaryHostDeviceID = localDeviceID
+                loaded.summaryHostUpdatedAt = Date(timeIntervalSince1970: 1_700_000_001)
+                changed = true
+            }
+            if loaded.reportLanguageUpdatedAt == nil && reportLanguage != "Auto" {
+                loaded.reportLanguage = reportLanguage
+                loaded.reportLanguageUpdatedAt = Date(timeIntervalSince1970: 1_700_000_001)
+                changed = true
+            }
+            if changed {
                 try? store.saveTimeAuditConfig(loaded)
             }
             timeAuditConfig = loaded
+            applySyncedWorkspaceSettings(from: loaded)
             assistantMessages = (try? store.loadAssistantMessages()) ?? []
         } catch {
             timeAuditConfig = .defaultConfig()
@@ -945,10 +1047,7 @@ final class DaySpoolModel {
     }
 
     func generateLastHour() {
-        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
-            if !codexEnabled { statusMessage = "Enable AI Reports in Settings to generate reports." }
-            return
-        }
+        guard job == nil, !testing, fixtureWindow == nil, let store else { return }
         let client: any ReportSummarizingClient
         do {
             client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
@@ -967,10 +1066,7 @@ final class DaySpoolModel {
     }
 
     func generateManualDayReport(for date: Date? = nil) {
-        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
-            if !codexEnabled { statusMessage = "Enable AI Reports in Settings to generate reports." }
-            return
-        }
+        guard job == nil, !testing, fixtureWindow == nil, let store else { return }
         let client: any ReportSummarizingClient
         do {
             client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
@@ -993,10 +1089,7 @@ final class DaySpoolModel {
     }
 
     func generateManualWeekReport(for date: Date? = nil) {
-        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else {
-            if !codexEnabled { statusMessage = "Enable AI Reports in Settings to generate reports." }
-            return
-        }
+        guard job == nil, !testing, fixtureWindow == nil, let store else { return }
         let client: any ReportSummarizingClient
         do {
             client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
@@ -1019,7 +1112,7 @@ final class DaySpoolModel {
     }
 
     func regenerateReport(_ report: StoredReport) {
-        guard codexEnabled, job == nil, !testing, fixtureWindow == nil, let store else { return }
+        guard job == nil, !testing, fixtureWindow == nil, let store else { return }
         let client: any ReportSummarizingClient
         do {
             client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
@@ -1297,6 +1390,7 @@ final class DaySpoolModel {
                 if result.hadLocalChanges {
                     if result.importedAuditConfig, let reloaded = try? store.loadTimeAuditConfig() {
                         self.timeAuditConfig = reloaded
+                        self.applySyncedWorkspaceSettings(from: reloaded)
                     }
                     self.reloadReports()
                     self.scheduleJournalReload(debounce: false, resetLimit: false)
@@ -1456,8 +1550,13 @@ final class DaySpoolModel {
                 ReportKind.activeCases.contains($0.period.kind) &&
                     ($0.period.isManual || $0.state == .ready || $0.period.end > cutoff)
             } ?? []
+            if statusMessageIsTransientDBError {
+                statusMessage = nil
+                statusMessageIsTransientDBError = false
+            }
         } catch {
             statusMessage = error.localizedDescription
+            statusMessageIsTransientDBError = error is JournalStore.DatabaseError
         }
     }
 
@@ -1478,6 +1577,10 @@ final class DaySpoolModel {
                 try store.enqueueClosed(now: now.addingTimeInterval(-45), calendar: calendar)
                 nextQueueScan = now.addingTimeInterval(20)
                 reloadReports()
+                if statusMessageIsTransientDBError {
+                    statusMessage = nil
+                    statusMessageIsTransientDBError = false
+                }
             }
             guard codexEnabled, job == nil, now >= nextCodexAttempt,
                   let next = try store.due(now: now, after: codexSince ?? .distantPast) else { return }
@@ -1486,11 +1589,18 @@ final class DaySpoolModel {
                 client = try ReportProviderFactory.makeClient(from: currentProviderConfig)
             } catch {
                 statusMessage = error.localizedDescription
+                statusMessageIsTransientDBError = false
                 nextCodexAttempt = now.addingTimeInterval(5 * 60)
                 return
             }
             run(next, store: store, client: client)
-        } catch { statusMessage = error.localizedDescription }
+        } catch {
+            statusMessage = error.localizedDescription
+            statusMessageIsTransientDBError = error is JournalStore.DatabaseError
+            if statusMessageIsTransientDBError {
+                nextQueueScan = now.addingTimeInterval(20)
+            }
+        }
     }
 
     private func run(_ report: StoredReport, store: JournalStore, client: any ReportSummarizingClient) {

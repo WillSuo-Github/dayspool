@@ -3,7 +3,9 @@ import SwiftUI
 
 struct OverviewView: View {
     let model: DaySpoolModel
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredHour: Int?
+    @State private var showEntrance = false
 
     private var summary: DaySummary { model.daySummary }
 
@@ -18,122 +20,158 @@ struct OverviewView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 headerSection
+                    .staggeredCardEntrance(isShowing: showEntrance, index: 0, baseOffset: 12, offsetIncrement: 0, duration: 0.44, bounce: 0.16)
 
                 if !model.accessibilityGranted {
                     permissionBanner
+                        .staggeredCardEntrance(isShowing: showEntrance, index: 1)
                 }
 
                 if summary.totalEventCount == 0 && !model.isLoadingSummary {
                     emptyDayCard
+                        .staggeredCardEntrance(isShowing: showEntrance, index: 1)
                 } else {
                     kpiGrid
+
                     if model.selectedDayBreakdown.totalSeconds > 0 {
                         tagBreakdownCard
+                            .staggeredCardEntrance(isShowing: showEntrance, index: 3)
                     }
+
                     hourlyRhythmCard
+                        .staggeredCardEntrance(isShowing: showEntrance, index: 4)
+
                     bottomColumns
+                        .staggeredCardEntrance(isShowing: showEntrance, index: 5)
                 }
             }
-            .padding(24)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 22)
             .frame(maxWidth: 1180, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DaySpoolPalette.canvasBackground(for: colorScheme).ignoresSafeArea())
         .navigationTitle("Overview")
+        .task {
+            guard !showEntrance else { return }
+            try? await Task.sleep(for: .milliseconds(45))
+            guard !Task.isCancelled else { return }
+            showEntrance = true
+        }
     }
 
-    // MARK: - Header
+    // MARK: - Editorial Header
 
     private var headerSection: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .bottom, spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(model.isViewingToday ? (model.isRecording ? "TODAY · LIVE" : "TODAY · PAUSED") : "DAILY ARCHIVE")
+                    .font(.dayspool(size: 10.5, weight: .semibold))
+                    .tracking(1.3)
+                    .foregroundStyle(.secondary)
+
                 Text(model.selectedDate.formatted(.dateTime.weekday(.wide).month(.wide).day().year()))
-                    .font(.title2.weight(.semibold))
+                    .font(.dayspool(size: 26, weight: .bold))
+                    .tracking(-0.6)
+                    .foregroundStyle(.primary)
+
                 if model.isViewingToday {
                     if let live = model.liveSession, model.isRecording {
                         HStack(spacing: 6) {
-                            PulsingDot(color: .green, active: true)
+                            PulsingDot(color: DaySpoolPalette.recordingEmerald, active: true)
                             Text("Tracking \(live.appName)")
-                                .font(.callout.weight(.medium))
+                                .font(.dayspool(size: 12.5, weight: .medium))
                                 .foregroundStyle(.secondary)
                             if !live.window.isEmpty {
                                 Text("· \(live.window)")
-                                    .font(.callout)
+                                    .font(.dayspool(size: 12.5))
                                     .foregroundStyle(.tertiary)
                                     .lineLimit(1)
                             }
                         }
                     } else {
                         Text(model.isRecording ? "Recording active · switch to any app to capture" : "Recording paused")
-                            .font(.callout)
+                            .font(.dayspool(size: 12.5))
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    Text("Recorded activity summary")
-                        .font(.callout)
+                    Text("Recorded activity & time distribution")
+                        .font(.dayspool(size: 12.5))
                         .foregroundStyle(.secondary)
                 }
             }
-            Spacer()
+
+            Spacer(minLength: 12)
+
             if model.isLoadingSummary {
                 ProgressView()
                     .controlSize(.small)
+                    .padding(.trailing, 4)
             }
+
             Button {
-                model.jumpToTimeline()
+                withAnimation(DaySpoolMotion.stateChange) {
+                    model.jumpToTimeline()
+                }
             } label: {
                 Label("Open Timeline", systemImage: "list.bullet.rectangle")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(DaySpoolSecondaryPillButtonStyle())
+            .controlSize(.small)
         }
     }
 
     private var permissionBanner: some View {
-        SurfaceCard(padding: 14, cornerRadius: 12) {
-            HStack(spacing: 12) {
-                Image(systemName: "hand.raised.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.orange)
+        SurfaceCard(padding: 15, cornerRadius: DaySpoolRadius.card) {
+            HStack(spacing: 13) {
+                DaySpoolIconTile(
+                    systemImage: "hand.raised",
+                    tint: DaySpoolPalette.warmAmber,
+                    size: .regular,
+                    usesSemanticTint: true
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(AccessibilityReader.permissionName) permission needed for window titles & text")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.dayspool(size: 13, weight: .semibold))
                     Text("App switching is still recorded, but granting access unlocks window titles, text edits, and richer AI summaries.")
-                        .font(.caption)
+                        .font(.dayspool(size: 12))
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Button("Grant Access") { model.requestAccessibility() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(DaySpoolPrimaryPillButtonStyle())
                     .controlSize(.small)
                 Button("Open Settings") { model.openAccessibilitySettings() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(DaySpoolSecondaryPillButtonStyle())
                     .controlSize(.small)
             }
         }
     }
 
     private var emptyDayCard: some View {
-        SurfaceCard(padding: 36, cornerRadius: 14) {
+        SurfaceCard(padding: 40, cornerRadius: DaySpoolRadius.panel) {
             VStack(spacing: 14) {
-                Image(systemName: "clock.badge.questionmark")
-                    .font(.system(size: 38))
-                    .foregroundStyle(.secondary)
+                DaySpoolIconTile(systemImage: "clock", size: .large)
                 Text("No recorded activity on \(model.selectedDayLabel)")
-                    .font(.title3.weight(.semibold))
+                    .font(.dayspool(size: 17, weight: .semibold))
+                    .tracking(-0.2)
                 Text(model.isViewingToday
-                     ? "Switch to another app while recording is enabled to start building today's timeline."
-                     : "DaySpool didn't record any events on this date.")
-                    .font(.callout)
+                     ? "Switch to another app while recording is enabled to start building today’s timeline."
+                     : "DaySpool didn’t record any events on this date.")
+                    .font(.dayspool(size: 13))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
+                    .frame(maxWidth: 400)
                 if let recentDay = model.activeDays.first(where: { !model.localCalendar.isDate($0, inSameDayAs: model.selectedDate) }) {
                     Button {
-                        model.selectedDate = recentDay
+                        withAnimation(DaySpoolMotion.stateChange) {
+                            model.selectedDate = recentDay
+                        }
                     } label: {
-                        Label("Jump to \(recentDay.formatted(.dateTime.month(.abbreviated).day().year()))", systemImage: "arrow.uturn.backward.circle")
+                        Label("Jump to \(recentDay.formatted(.dateTime.month(.abbreviated).day().year()))", systemImage: "arrow.uturn.backward")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(DaySpoolPrimaryPillButtonStyle())
+                    .controlSize(.regular)
                     .padding(.top, 4)
                 }
             }
@@ -147,94 +185,41 @@ struct OverviewView: View {
         let topApp = summary.appUsage.first
         let contextCount = summary.editCount + summary.ocrCount
         return LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 320), spacing: 14)], spacing: 14) {
-            metricCard(
-                title: "Active Time",
+            OverviewKPICard(
+                title: "ACTIVE TIME",
                 value: DurationFormatter.compact(summary.totalActiveSeconds),
                 subtitle: "\(summary.activityCount) sessions · \(summary.appUsage.count) apps",
-                icon: "clock.fill",
-                tint: EventKind.activity.tint
+                icon: "clock",
+                action: nil
             )
+            .staggeredCardEntrance(isShowing: showEntrance, index: 1, baseOffset: 16, offsetIncrement: 10, delayStep: 0.03)
 
-            SurfaceCard(padding: 15) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Top App")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if let topApp {
-                            AppIconView(bundleID: topApp.bundleID, appName: topApp.appName, size: 20)
-                        } else {
-                            Image(systemName: "app.dashed")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Text(topApp?.appName ?? "—")
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                    if let topApp, summary.totalActiveSeconds > 0 {
-                        let pct = Int((topApp.duration / summary.totalActiveSeconds * 100).rounded())
-                        Text("\(DurationFormatter.compact(topApp.duration)) · \(pct)% of active time")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("No app sessions yet")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+            OverviewTopAppCard(topApp: topApp, totalActiveSeconds: summary.totalActiveSeconds) {
+                if let topApp {
+                    model.jumpToTimeline(appBundleID: topApp.bundleID, appName: topApp.appName)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .staggeredCardEntrance(isShowing: showEntrance, index: 2, baseOffset: 16, offsetIncrement: 10, delayStep: 0.03)
 
-            Button {
+            OverviewKPICard(
+                title: "CAPTURED CONTEXT",
+                value: "\(contextCount)",
+                subtitle: "\(summary.editCount) text edits · \(summary.ocrCount) OCR",
+                icon: "text.viewfinder"
+            ) {
                 model.jumpToTimeline(kinds: [.edit, .ocr])
-            } label: {
-                metricCard(
-                    title: "Captured Context",
-                    value: "\(contextCount)",
-                    subtitle: "\(summary.editCount) text edits · \(summary.ocrCount) OCR",
-                    icon: "text.viewfinder",
-                    tint: EventKind.edit.tint
-                )
             }
-            .buttonStyle(.plain)
+            .staggeredCardEntrance(isShowing: showEntrance, index: 3, baseOffset: 16, offsetIncrement: 10, delayStep: 0.03)
 
-            Button {
+            OverviewKPICard(
+                title: "FILE CHANGES",
+                value: "\(summary.fileCount)",
+                subtitle: model.filesEnabled ? "File monitor active" : "File monitor paused",
+                icon: "doc.badge.clock"
+            ) {
                 model.activeSection = .files
-            } label: {
-                metricCard(
-                    title: "File Changes",
-                    value: "\(summary.fileCount)",
-                    subtitle: model.filesEnabled ? "File monitor active" : "File monitor paused",
-                    icon: "doc.badge.clock",
-                    tint: EventKind.file.tint
-                )
             }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func metricCard(title: String, value: String, subtitle: String, icon: String, tint: Color) -> some View {
-        SurfaceCard(padding: 15) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(title)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Image(systemName: icon)
-                        .font(.subheadline)
-                        .foregroundStyle(tint)
-                }
-                Text(value)
-                    .font(.title2.weight(.semibold).monospacedDigit())
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .staggeredCardEntrance(isShowing: showEntrance, index: 4, baseOffset: 16, offsetIncrement: 10, delayStep: 0.03)
         }
     }
 
@@ -242,33 +227,37 @@ struct OverviewView: View {
 
     private var tagBreakdownCard: some View {
         let breakdown = model.selectedDayBreakdown
-        return SurfaceCard(padding: 18) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Time by Tag")
-                            .font(.headline)
-                        Text("Exact SQLite duration across your configured tags (\(breakdown.classifiedPercentage)% classified)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
+        return SurfaceCard(padding: 20, cornerRadius: DaySpoolRadius.panel) {
+            VStack(alignment: .leading, spacing: 16) {
+                DaySpoolSectionHeader(
+                    "Time by Tag",
+                    subtitle: "Exact SQLite duration across your tags · \(breakdown.classifiedPercentage)% classified"
+                ) {
                     if !model.clarifications.isEmpty {
                         Button {
-                            model.activeSection = .assistant
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "questionmark.circle.fill")
-                                    .font(.caption2)
-                                Text("\(model.clarifications.count) needs tagging")
-                                    .font(.caption.weight(.semibold))
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2)
+                            withAnimation(DaySpoolMotion.stateChange) {
+                                model.activeSection = .assistant
                             }
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.orange.opacity(0.12), in: Capsule())
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(DaySpoolPalette.warmAmber)
+                                    .frame(width: 6, height: 6)
+                                Text("\(model.clarifications.count) needs tagging")
+                                    .font(.dayspool(size: 11.5, weight: .semibold))
+                                Image(systemName: "chevron.right")
+                                    .font(.dayspool(size: 9.5, weight: .semibold))
+                            }
+                            .foregroundStyle(DaySpoolPalette.warningInk(for: colorScheme))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                DaySpoolPalette.warmAmber.opacity(colorScheme == .dark ? 0.15 : 0.10),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule().strokeBorder(DaySpoolPalette.warmAmber.opacity(0.28), lineWidth: DaySpoolRadius.hairline)
+                            }
                         }
                         .buttonStyle(.plain)
                     }
@@ -276,20 +265,23 @@ struct OverviewView: View {
 
                 // Proportional stacked bar
                 GeometryReader { geo in
-                    HStack(spacing: 2) {
+                    let totalGap = CGFloat(max(0, breakdown.tagSlices.count - 1) * 3)
+                    let usableWidth = max(1, geo.size.width - totalGap)
+                    HStack(spacing: 3) {
                         ForEach(breakdown.tagSlices) { slice in
                             let frac = max(0.015, slice.seconds / max(1, breakdown.totalSeconds))
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(slice.color.gradient)
-                                .frame(width: max(6, (geo.size.width - CGFloat(max(0, breakdown.tagSlices.count - 1) * 2)) * frac))
+                                .fill(slice.color.opacity(colorScheme == .dark ? 0.88 : 0.85))
+                                .frame(width: max(6, usableWidth * frac))
                                 .help("\(slice.tagName): \(DurationFormatter.compact(slice.seconds))")
                         }
                     }
                 }
-                .frame(height: 10)
+                .frame(height: 9)
+                .animation(DaySpoolMotion.stateChange, value: breakdown.totalSeconds)
 
-                // Tag pills with exact duration + percentage
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 8) {
+                // Tag grid
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 8) {
                     ForEach(breakdown.tagSlices) { slice in
                         let pct = breakdown.totalSeconds > 0
                             ? Int((slice.seconds / breakdown.totalSeconds * 100).rounded())
@@ -297,51 +289,71 @@ struct OverviewView: View {
                         HStack(spacing: 8) {
                             Circle()
                                 .fill(slice.color)
-                                .frame(width: 8, height: 8)
+                                .frame(width: 7, height: 7)
                             Text(slice.tagName)
-                                .font(.callout.weight(.medium))
+                                .font(.dayspool(size: 12.5, weight: .medium))
                                 .lineLimit(1)
-                            Spacer()
+                                .layoutPriority(1)
+                            Spacer(minLength: 6)
                             Text(DurationFormatter.compact(slice.seconds))
-                                .font(.callout.weight(.semibold).monospacedDigit())
+                                .font(.dayspool(size: 12.5, weight: .semibold))
+                                .monospacedDigit()
+                                .contentTransition(.numericText())
                             Text("\(pct)%")
-                                .font(.caption.monospacedDigit())
+                                .font(.dayspool(size: 11))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
-                                .frame(width: 32, alignment: .trailing)
+                                .frame(width: 30, alignment: .trailing)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            DaySpoolPalette.subtleSurface(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(DaySpoolPalette.hairline(for: colorScheme), lineWidth: DaySpoolRadius.hairline)
+                        }
                     }
                 }
 
                 // Top projects / windows strip
                 if !breakdown.projectSlices.isEmpty {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Top Projects & Windows")
-                            .font(.caption.weight(.semibold))
+                    Rectangle()
+                        .fill(DaySpoolPalette.hairline(for: colorScheme))
+                        .frame(height: 0.75)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("TOP PROJECTS & WINDOWS")
+                            .font(.dayspool(size: 10, weight: .semibold))
+                            .tracking(0.8)
                             .foregroundStyle(.secondary)
+
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 7) {
                                 ForEach(breakdown.projectSlices.prefix(8)) { proj in
                                     HStack(spacing: 6) {
                                         AppIconView(bundleID: proj.bundleID, appName: proj.appName, size: 15)
                                         Text(verbatim: proj.displayName)
-                                            .font(.caption.weight(.medium))
+                                            .font(.dayspool(size: 11.5, weight: .medium))
                                             .lineLimit(1)
                                         if let tagName = proj.tagName {
-                                            Text(tagName)
-                                                .font(.caption2)
+                                            Text("· \(tagName)")
+                                                .font(.dayspool(size: 11))
                                                 .foregroundStyle(.secondary)
                                         }
                                         Text(DurationFormatter.compact(proj.seconds))
-                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .font(.dayspool(size: 11, weight: .semibold))
+                                            .monospacedDigit()
                                             .foregroundStyle(.secondary)
                                     }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(Color.primary.opacity(0.045), in: Capsule())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(DaySpoolPalette.subtleSurface(for: colorScheme), in: Capsule())
+                                    .overlay {
+                                        Capsule().strokeBorder(DaySpoolPalette.hairline(for: colorScheme), lineWidth: DaySpoolRadius.hairline)
+                                    }
                                 }
                             }
                         }
@@ -357,35 +369,38 @@ struct OverviewView: View {
         let peakMinutes = max(15.0, (summary.hourlyActivity.map(\.activeMinutes).max() ?? 0).rounded(.up))
         let hoveredBucket = hoveredHour.flatMap { hour in summary.hourlyActivity.first { $0.hour == hour } }
 
-        return SurfaceCard(padding: 18) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Hourly Rhythm")
-                            .font(.headline)
-                        Text("Active minutes across 24 hours · click any bar to inspect that hour")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
+        return SurfaceCard(padding: 20, cornerRadius: DaySpoolRadius.panel) {
+            VStack(alignment: .leading, spacing: 16) {
+                DaySpoolSectionHeader(
+                    "Hourly Rhythm",
+                    subtitle: "Active minutes across 24 hours · click any bar to inspect"
+                ) {
                     if let bucket = hoveredBucket, bucket.activeSeconds > 0 {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 7) {
                             Text(DurationFormatter.hourRange(bucket.hour))
-                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .font(.dayspool(size: 11.5, weight: .semibold))
+                                .monospacedDigit()
                             Text(DurationFormatter.compact(bucket.activeSeconds))
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(EventKind.activity.tint)
+                                .font(.dayspool(size: 11.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(DaySpoolPalette.primaryInk(for: colorScheme))
                             if let app = bucket.topAppName {
                                 Text("· \(app)")
-                                    .font(.caption)
+                                    .font(.dayspool(size: 11.5))
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 4.5)
+                        .background(DaySpoolPalette.subtleSurface(for: colorScheme), in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(DaySpoolPalette.hairline(for: colorScheme), lineWidth: DaySpoolRadius.hairline)
+                        }
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
                 }
+                .animation(DaySpoolMotion.hover, value: hoveredHour)
 
                 Chart(summary.hourlyActivity) { bucket in
                     BarMark(
@@ -394,8 +409,10 @@ struct OverviewView: View {
                     )
                     .foregroundStyle(
                         hoveredHour == bucket.hour
-                            ? EventKind.activity.tint
-                            : (bucket.activeSeconds > 0 ? EventKind.activity.tint.opacity(0.72) : Color.secondary.opacity(0.12))
+                            ? DaySpoolPalette.chartBarActive(for: colorScheme)
+                            : (bucket.activeSeconds > 0
+                                ? DaySpoolPalette.chartBarRest(for: colorScheme)
+                                : DaySpoolPalette.subtleSurface(for: colorScheme))
                     )
                     .cornerRadius(4)
                 }
@@ -404,11 +421,12 @@ struct OverviewView: View {
                 .chartXAxis {
                     AxisMarks(values: [0, 3, 6, 9, 12, 15, 18, 21]) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
-                            .foregroundStyle(Color.secondary.opacity(0.2))
+                            .foregroundStyle(DaySpoolPalette.hairline(for: colorScheme))
                         AxisValueLabel {
                             if let hour = value.as(Int.self) {
                                 Text(String(format: "%02d:00", hour))
-                                    .font(.caption2.monospacedDigit())
+                                    .font(.dayspool(size: 10.5))
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -417,11 +435,12 @@ struct OverviewView: View {
                 .chartYAxis {
                     AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                            .foregroundStyle(Color.secondary.opacity(0.15))
+                            .foregroundStyle(DaySpoolPalette.hairline(for: colorScheme))
                         AxisValueLabel {
                             if let mins = value.as(Double.self) {
                                 Text("\(Int(mins))m")
-                                    .font(.caption2.monospacedDigit())
+                                    .font(.dayspool(size: 10.5))
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -439,7 +458,7 @@ struct OverviewView: View {
                                     let x = location.x - geometry[plotFrame].origin.x
                                     if let value: Double = proxy.value(atX: x) {
                                         let hour = max(0, min(23, Int(value.rounded())))
-                                        hoveredHour = hour
+                                        if hoveredHour != hour { hoveredHour = hour }
                                     }
                                 case .ended:
                                     hoveredHour = nil
@@ -455,7 +474,7 @@ struct OverviewView: View {
                             }
                     }
                 }
-                .frame(height: 155)
+                .frame(height: 158)
             }
         }
     }
@@ -468,7 +487,7 @@ struct OverviewView: View {
                 appBreakdownCard
                     .frame(minWidth: 360, maxWidth: .infinity)
                 dayReportsCard
-                    .frame(width: 340)
+                    .frame(width: 356)
             }
             VStack(spacing: 16) {
                 appBreakdownCard
@@ -479,160 +498,290 @@ struct OverviewView: View {
 
     private var appBreakdownCard: some View {
         let maxDuration = max(1, summary.appUsage.first?.duration ?? 1)
-        return SurfaceCard(padding: 18) {
+        return SurfaceCard(padding: 20, cornerRadius: DaySpoolRadius.panel) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("App Breakdown")
-                        .font(.headline)
-                    Spacer()
-                    Text("\(summary.appUsage.count) apps")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                DaySpoolSectionHeader("App Breakdown", count: summary.appUsage.count)
 
                 if summary.appUsage.isEmpty {
                     Text("No app sessions recorded on this day.")
-                        .font(.callout)
+                        .font(.dayspool(size: 13))
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 12)
                 } else {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 4) {
                         ForEach(summary.appUsage.prefix(12)) { app in
-                            Button {
+                            OverviewAppRow(
+                                app: app,
+                                maxDuration: maxDuration,
+                                totalActiveSeconds: summary.totalActiveSeconds
+                            ) {
                                 model.jumpToTimeline(appBundleID: app.bundleID, appName: app.appName)
-                            } label: {
-                                appUsageRow(app, maxDuration: maxDuration)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
         }
-    }
-
-    private func appUsageRow(_ app: AppUsageSummary, maxDuration: TimeInterval) -> some View {
-        let ratio = max(0.03, min(1.0, app.duration / maxDuration))
-        let pct = summary.totalActiveSeconds > 0 ? Int((app.duration / summary.totalActiveSeconds * 100).rounded()) : 0
-        let accent = AppVisualCache.shared.accentColor(for: app.bundleID)
-
-        return HStack(spacing: 12) {
-            AppIconView(bundleID: app.bundleID, appName: app.appName, size: 28)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(app.appName)
-                        .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                    Text("\(app.sessionCount) \(app.sessionCount == 1 ? "session" : "sessions")")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                    Spacer()
-                    Text(DurationFormatter.compact(app.duration))
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                    Text("\(pct)%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
-                }
-
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.primary.opacity(0.06))
-                        Capsule()
-                            .fill(accent.gradient)
-                            .frame(width: max(6, geo.size.width * ratio))
-                    }
-                }
-                .frame(height: 6)
-            }
-        }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 6)
-        .contentShape(Rectangle())
     }
 
     private var dayReportsCard: some View {
         let preferred = dayReports.first { $0.period.kind == .day } ?? dayReports.first
-        return SurfaceCard(padding: 18) {
+        return SurfaceCard(padding: 20, cornerRadius: DaySpoolRadius.panel) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label("AI Highlights", systemImage: "sparkles")
-                        .font(.headline)
-                    Spacer()
+                DaySpoolSectionHeader("AI Highlights") {
                     if let preferred {
                         Button("View All") {
-                            model.activeSection = .reports(preferred.period.kind)
+                            withAnimation(DaySpoolMotion.stateChange) {
+                                model.activeSection = .reports(preferred.period.kind)
+                            }
                         }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(.plain)
+                        .font(.dayspool(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
                     }
                 }
 
                 if let preferred, let content = preferred.content, !content.items.isEmpty {
                     HStack(spacing: 8) {
                         Text(preferred.period.label)
-                            .font(.caption)
+                            .font(.dayspool(size: 11.5))
                             .foregroundStyle(.secondary)
                         if let stats = content.budgetStats, stats.wasTruncated {
                             StatusPill(
-                                text: "Over \(max(1, stats.budgetBytes / 1024)) KB Budget · May Omit Info",
+                                text: "Over \(max(1, stats.budgetBytes / 1024)) KB",
                                 icon: "exclamationmark.triangle.fill",
-                                tint: .orange
+                                tone: .warning
                             )
                         }
                     }
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(Array(content.items.prefix(5).enumerated()), id: \.offset) { _, item in
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 HStack(spacing: 6) {
-                                    StatusPill(text: item.status.title, icon: item.status.icon, tint: item.status.tint)
+                                    Image(systemName: item.status.icon)
+                                        .font(.dayspool(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(item.status == .blocked ? DaySpoolPalette.warningInk(for: colorScheme) : .secondary)
                                     Text(item.project)
-                                        .font(.caption.weight(.semibold))
+                                        .font(.dayspool(size: 12.5, weight: .semibold))
                                         .lineLimit(1)
                                 }
                                 Text(item.update)
-                                    .font(.caption)
+                                    .font(.dayspool(size: 12))
                                     .foregroundStyle(.secondary)
+                                    .lineSpacing(2)
                                     .lineLimit(3)
                             }
-                            .padding(10)
+                            .padding(11)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(
+                                DaySpoolPalette.subtleSurface(for: colorScheme),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(DaySpoolPalette.hairline(for: colorScheme), lineWidth: DaySpoolRadius.hairline)
+                            }
                         }
                     }
                 } else {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(model.codexEnabled
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(model.isProviderReady
                              ? "No AI summary generated for this day yet."
-                             : "Enable an AI provider (Codex CLI, Claude CLI, agy CLI, OpenAI, Anthropic, Gemini, or local Ollama) in Settings to generate rich daily and weekly reports.")
-                            .font(.callout)
+                             : "Configure an AI provider in Settings to generate daily and weekly reports.")
+                            .font(.dayspool(size: 12.5))
                             .foregroundStyle(.secondary)
+                            .lineSpacing(2)
 
-                        if model.codexEnabled {
-                            HStack(spacing: 8) {
-                                Button {
-                                    model.generateManualDayReport(for: model.selectedDate)
-                                    model.activeSection = .reports(.day)
-                                } label: {
-                                    Label(model.generating ? "Generating…" : "Summarize Day", systemImage: "sparkles")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(model.generating || !model.isProviderReady)
+                        if model.isProviderReady {
+                            Button {
+                                model.generateManualDayReport(for: model.selectedDate)
+                                model.activeSection = .reports(.day)
+                            } label: {
+                                Label(model.generating ? "Generating…" : "Summarize Day", systemImage: "sparkles")
                             }
+                            .buttonStyle(DaySpoolPrimaryPillButtonStyle())
+                            .controlSize(.small)
+                            .disabled(model.generating)
                         } else {
                             SettingsLink {
-                                Label("Configure AI Provider", systemImage: "gear")
+                                Label("Configure AI Provider", systemImage: "gearshape")
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(DaySpoolSecondaryPillButtonStyle())
                             .controlSize(.small)
                         }
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 4)
                 }
             }
+        }
+    }
+}
+
+// MARK: - Editorial KPI & Interactive App Rows
+
+private struct OverviewKPICard: View {
+    let title: String
+    let value: String
+    let subtitle: String
+    let icon: String
+    let action: (() -> Void)?
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let card = VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text(title)
+                    .font(.dayspool(size: 10, weight: .semibold))
+                    .tracking(0.8)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                DaySpoolIconTile(systemImage: icon, size: .compact)
+            }
+            Text(value)
+                .font(.dayspool(size: 25, weight: .bold))
+                .tracking(-0.5)
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .lineLimit(1)
+            Text(subtitle)
+                .font(.dayspool(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .daySpoolCardRim(isSelected: false, isHovered: isHovered && action != nil, cornerRadius: DaySpoolRadius.card)
+        .daySpoolHoverLift(isHovered: isHovered && action != nil, scale: 1.012)
+        .onHover { isHovered = $0 }
+
+        if let action {
+            Button(action: action) { card }
+                .buttonStyle(.plain)
+        } else {
+            card
+        }
+    }
+}
+
+private struct OverviewTopAppCard: View {
+    let topApp: AppUsageSummary?
+    let totalActiveSeconds: TimeInterval
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let interactive = topApp != nil
+        Button {
+            if interactive { action() }
+        } label: {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Text("TOP APP")
+                        .font(.dayspool(size: 10, weight: .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let topApp {
+                        AppIconView(bundleID: topApp.bundleID, appName: topApp.appName, size: 22)
+                    } else {
+                        DaySpoolIconTile(systemImage: "app.dashed", size: .compact)
+                    }
+                }
+                Text(topApp?.appName ?? "—")
+                    .font(.dayspool(size: 20, weight: .bold))
+                    .tracking(-0.4)
+                    .lineLimit(1)
+                    .frame(height: 30, alignment: .leading)
+                if let topApp, totalActiveSeconds > 0 {
+                    let pct = Int((topApp.duration / totalActiveSeconds * 100).rounded())
+                    Text("\(DurationFormatter.compact(topApp.duration)) · \(pct)% of active time")
+                        .font(.dayspool(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text("No app sessions yet")
+                        .font(.dayspool(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .daySpoolCardRim(isSelected: false, isHovered: isHovered && interactive, cornerRadius: DaySpoolRadius.card)
+            .daySpoolHoverLift(isHovered: isHovered && interactive, scale: 1.012)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct OverviewAppRow: View {
+    let app: AppUsageSummary
+    let maxDuration: TimeInterval
+    let totalActiveSeconds: TimeInterval
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    var body: some View {
+        let ratio = max(0.03, min(1.0, app.duration / maxDuration))
+        let pct = totalActiveSeconds > 0 ? Int((app.duration / totalActiveSeconds * 100).rounded()) : 0
+
+        Button(action: action) {
+            HStack(spacing: 12) {
+                AppIconView(bundleID: app.bundleID, appName: app.appName, size: 28)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(app.appName)
+                            .font(.dayspool(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("\(app.sessionCount) \(app.sessionCount == 1 ? "session" : "sessions")")
+                            .font(.dayspool(size: 11))
+                            .foregroundStyle(.tertiary)
+                        Spacer(minLength: 4)
+                        Text(DurationFormatter.compact(app.duration))
+                            .font(.dayspool(size: 12.5, weight: .semibold))
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                        Text("\(pct)%")
+                            .font(.dayspool(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(DaySpoolPalette.subtleSurface(for: colorScheme))
+                            Capsule()
+                                .fill(
+                                    isHovered
+                                        ? DaySpoolPalette.primaryInk(for: colorScheme)
+                                        : DaySpoolPalette.primaryInk(for: colorScheme).opacity(colorScheme == .dark ? 0.52 : 0.48)
+                                )
+                                .frame(width: max(6, geo.size.width * ratio))
+                        }
+                    }
+                    .frame(height: 5.5)
+                }
+            }
+            .padding(.vertical, 7)
+            .padding(.horizontal, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isHovered ? DaySpoolPalette.subtleSurface(for: colorScheme) : .clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(DaySpoolMotion.hover) { isHovered = hovering }
         }
     }
 }

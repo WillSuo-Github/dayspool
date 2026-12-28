@@ -496,12 +496,7 @@ enum SyncEngine {
         var lastExportedAuditHash = try store.syncState(forKey: "exported_audit_config_hash")
         let localAuditConfig = try store.loadTimeAuditConfig()
         let localAuditHash = localAuditConfig.contentHash()
-        let hasCustomAuditData = !localAuditConfig.rules.isEmpty
-            || !localAuditConfig.overrides.isEmpty
-            || !localAuditConfig.memories.isEmpty
-            || !localAuditConfig.dismissedKeys.isEmpty
-            || !localAuditConfig.deletedIDs.isEmpty
-            || localAuditConfig.tags != ActivityTag.defaults
+        let hasCustomAuditData = localAuditConfig.hasSyncableState
 
         var totalEvents = 0
         var totalDeletions = 0

@@ -9,12 +9,14 @@ struct DaySpoolApp: App {
     var body: some Scene {
         Window("DaySpool", id: "journal") {
             MainWindowHost(model: model, delegate: delegate)
-                .frame(minWidth: 860, minHeight: 560)
+                .dayspoolAppTypography()
+                .frame(minWidth: 900, minHeight: 580)
         }
-        .defaultSize(width: 1140, height: 740)
+        .defaultSize(width: 1180, height: 760)
 
         MenuBarExtra {
             MenuBarPopoverView(model: model)
+                .dayspoolAppTypography()
         } label: {
             MenuBarLabelView(model: model, delegate: delegate)
         }
@@ -22,6 +24,7 @@ struct DaySpoolApp: App {
 
         Settings {
             PreferencesView(model: model)
+                .dayspoolAppTypography()
         }
     }
 }
@@ -155,43 +158,42 @@ struct MenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             // Header + Status
             HStack(spacing: 10) {
                 PulsingDot(
-                    color: !model.accepted ? .secondary : (model.isRecording ? .green : .orange),
+                    color: !model.accepted ? .secondary : (model.isRecording ? DaySpoolPalette.recordingEmerald : DaySpoolPalette.warmAmber),
                     active: model.isRecording
                 )
                 VStack(alignment: .leading, spacing: 1) {
                     Text("DaySpool")
-                        .font(.headline)
+                        .font(.dayspool(size: 14, weight: .semibold))
+                        .tracking(-0.2)
                     Text(!model.accepted ? "Setup required" : (model.isRecording ? "Recording activity" : "Recording paused"))
-                        .font(.caption)
+                        .font(.dayspool(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if model.accepted {
                     if model.isRecording {
                         Button {
-                            model.togglePause()
+                            withAnimation(DaySpoolMotion.stateChange) { model.togglePause() }
                         } label: {
                             Label("Pause", systemImage: "pause.fill")
-                                .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(DaySpoolSecondaryPillButtonStyle())
+                        .controlSize(.mini)
                     } else {
                         Button {
-                            model.togglePause()
+                            withAnimation(DaySpoolMotion.stateChange) { model.togglePause() }
                         } label: {
                             Label("Resume", systemImage: "play.fill")
-                                .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .controlSize(.small)
+                        .buttonStyle(DaySpoolPrimaryPillButtonStyle())
+                        .controlSize(.mini)
                     }
                 }
             }
@@ -202,78 +204,83 @@ struct MenuBarPopoverView: View {
                     AppIconView(bundleID: live.bundleID, appName: live.appName, size: 24)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(live.appName)
-                            .font(.caption.weight(.semibold))
+                            .font(.dayspool(size: 12, weight: .semibold))
                             .lineLimit(1)
                         if !live.window.isEmpty {
                             Text(live.window)
-                                .font(.caption2)
+                                .font(.dayspool(size: 11))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                     }
                     Spacer()
-                    Text("Live")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.green)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.14), in: Capsule())
+                    StatusPill(text: "Live", tone: .active)
                 }
                 .padding(9)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(DaySpoolPalette.subtleSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(DaySpoolPalette.hairline(for: colorScheme), lineWidth: DaySpoolRadius.hairline)
+                }
             }
 
             // Today At a Glance
             if model.accepted {
                 let today = model.todaySummary
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Today")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(DurationFormatter.compact(today.totalActiveSeconds))
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                    }
+                SurfaceCard(padding: 12, cornerRadius: 12) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("TODAY")
+                                .font(.dayspool(size: 10, weight: .semibold))
+                                .tracking(0.8)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(DurationFormatter.compact(today.totalActiveSeconds))
+                                .font(.dayspool(size: 13.5, weight: .semibold))
+                                .monospacedDigit()
+                                .contentTransition(.numericText())
+                        }
 
-                    if today.appUsage.isEmpty {
-                        Text("No app sessions recorded yet today.")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    } else {
-                        let maxDur = max(1, today.appUsage.first?.duration ?? 1)
-                        VStack(spacing: 7) {
-                            ForEach(today.appUsage.prefix(4)) { app in
-                                HStack(spacing: 8) {
-                                    AppIconView(bundleID: app.bundleID, appName: app.appName, size: 18)
-                                    Text(app.appName)
-                                        .font(.caption)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    GeometryReader { geo in
-                                        Capsule()
-                                            .fill(AppVisualCache.shared.accentColor(for: app.bundleID).opacity(0.75))
-                                            .frame(width: max(4, geo.size.width * min(1, app.duration / maxDur)))
+                        if today.appUsage.isEmpty {
+                            Text("No app sessions recorded yet today.")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            let maxDur = max(1, today.appUsage.first?.duration ?? 1)
+                            VStack(spacing: 7) {
+                                ForEach(today.appUsage.prefix(4)) { app in
+                                    HStack(spacing: 8) {
+                                        AppIconView(bundleID: app.bundleID, appName: app.appName, size: 18)
+                                        Text(app.appName)
+                                            .font(.dayspool(size: 12, weight: .medium))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        GeometryReader { geo in
+                                            ZStack(alignment: .leading) {
+                                                Capsule()
+                                                    .fill(DaySpoolPalette.subtleSurface(for: colorScheme))
+                                                Capsule()
+                                                    .fill(DaySpoolPalette.primaryInk(for: colorScheme).opacity(0.62))
+                                                    .frame(width: max(4, geo.size.width * min(1, app.duration / maxDur)))
+                                            }
+                                        }
+                                        .frame(width: 54, height: 4.5)
+                                        Text(DurationFormatter.compact(app.duration))
+                                            .font(.dayspool(size: 11, weight: .medium))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 44, alignment: .trailing)
                                     }
-                                    .frame(width: 56, height: 5)
-                                    Text(DurationFormatter.compact(app.duration))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 44, alignment: .trailing)
                                 }
                             }
                         }
                     }
                 }
-                .padding(11)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                )
             }
 
-            Divider()
+            Rectangle()
+                .fill(DaySpoolPalette.hairline(for: colorScheme))
+                .frame(height: 0.75)
 
             // Quick Actions
             VStack(spacing: 2) {
@@ -281,11 +288,11 @@ struct MenuBarPopoverView: View {
                     openMainWindow()
                 }
 
-                if model.codexEnabled {
+                if model.isProviderReady {
                     MenuBarActionRow(model.generating ? "Generating Report…" : "Summarize Today", icon: "sparkles") {
                         model.generateManualDayReport(for: Date())
                     }
-                    .disabled(model.generating || !model.isProviderReady)
+                    .disabled(model.generating)
                 }
 
                 HStack(spacing: 4) {
@@ -301,7 +308,8 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: 316)
+        .background(DaySpoolPalette.canvasBackground(for: colorScheme))
     }
 
     private func openMainWindow() {
@@ -329,7 +337,6 @@ struct MenuBarPopoverView: View {
                 window.makeKeyAndOrderFront(nil)
             }
         }
-        // Run after MenuBarExtra's popover panel resigns so macOS does not return focus to the previous app.
         DispatchQueue.main.async(execute: focus)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: focus)
     }
@@ -339,6 +346,7 @@ private struct MenuBarActionRow: View {
     let title: String
     let icon: String
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
 
     init(_ title: String, icon: String, action: @escaping () -> Void) {
@@ -349,24 +357,28 @@ private struct MenuBarActionRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 Image(systemName: icon)
+                    .font(.dayspool(size: 12.5, weight: .medium))
                     .frame(width: 16)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isHovered ? DaySpoolPalette.primaryInk(for: colorScheme) : .secondary)
                 Text(title)
-                    .font(.callout)
+                    .font(.dayspool(size: 12.5, weight: .medium))
+                    .foregroundStyle(isHovered ? DaySpoolPalette.primaryInk(for: colorScheme) : .primary.opacity(0.86))
                 Spacer()
             }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
+            .padding(.horizontal, 9)
+            .frame(height: 29)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isHovered ? Color.primary.opacity(0.08) : .clear)
+                Capsule(style: .continuous)
+                    .fill(isHovered ? DaySpoolPalette.subtleSurface(for: colorScheme) : .clear)
             )
-            .contentShape(Rectangle())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            withAnimation(DaySpoolMotion.hover) { isHovered = hovering }
+        }
     }
 }
 
@@ -376,23 +388,26 @@ private struct MenuBarIconButton: View {
     let help: String
     var destructive = false
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(isHovered && destructive ? .red : .secondary)
-                .frame(width: 28, height: 28)
+                .font(.dayspool(size: 12.5, weight: .medium))
+                .foregroundStyle(isHovered && destructive ? DaySpoolPalette.destructiveInk(for: colorScheme) : .secondary)
+                .frame(width: 29, height: 29)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isHovered ? (destructive ? Color.red.opacity(0.12) : Color.primary.opacity(0.08)) : .clear)
+                    Circle()
+                        .fill(isHovered ? (destructive ? DaySpoolPalette.roseCoral.opacity(0.14) : DaySpoolPalette.subtleSurface(for: colorScheme)) : .clear)
                 )
-                .contentShape(Rectangle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
         .help(help)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            withAnimation(DaySpoolMotion.hover) { isHovered = hovering }
+        }
     }
 }

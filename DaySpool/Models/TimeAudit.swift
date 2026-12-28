@@ -254,6 +254,13 @@ struct TimeAuditConfig: Codable, Equatable, Sendable {
     var memories: [AssistantMemoryNote]
     var dismissedKeys: [String: Date]
     var deletedIDs: [String: Date]
+    /// Synced device ID of the sole Mac responsible for scheduled automatic Daily/Weekly summaries (`nil` = Off).
+    /// Only authoritative when `summaryHostUpdatedAt != nil`.
+    var summaryHostDeviceID: String?
+    var summaryHostUpdatedAt: Date?
+    /// Synced report language (`"Auto"`, `"English"`, `"Simplified Chinese"`, `"Traditional Chinese"`).
+    var reportLanguage: String?
+    var reportLanguageUpdatedAt: Date?
 
     static func defaultConfig() -> TimeAuditConfig {
         TimeAuditConfig(
@@ -264,7 +271,11 @@ struct TimeAuditConfig: Codable, Equatable, Sendable {
             overrides: [],
             memories: [],
             dismissedKeys: [:],
-            deletedIDs: [:]
+            deletedIDs: [:],
+            summaryHostDeviceID: nil,
+            summaryHostUpdatedAt: nil,
+            reportLanguage: nil,
+            reportLanguageUpdatedAt: nil
         )
     }
 
@@ -275,7 +286,11 @@ struct TimeAuditConfig: Codable, Equatable, Sendable {
          overrides: [TimeBlockOverride] = [],
          memories: [AssistantMemoryNote] = [],
          dismissedKeys: [String: Date] = [:],
-         deletedIDs: [String: Date] = [:]) {
+         deletedIDs: [String: Date] = [:],
+         summaryHostDeviceID: String? = nil,
+         summaryHostUpdatedAt: Date? = nil,
+         reportLanguage: String? = nil,
+         reportLanguageUpdatedAt: Date? = nil) {
         self.version = version
         self.updatedAt = updatedAt
         self.tags = tags
@@ -284,6 +299,21 @@ struct TimeAuditConfig: Codable, Equatable, Sendable {
         self.memories = memories
         self.dismissedKeys = dismissedKeys
         self.deletedIDs = deletedIDs
+        self.summaryHostDeviceID = summaryHostDeviceID
+        self.summaryHostUpdatedAt = summaryHostUpdatedAt
+        self.reportLanguage = reportLanguage
+        self.reportLanguageUpdatedAt = reportLanguageUpdatedAt
+    }
+
+    var hasSyncableState: Bool {
+        !rules.isEmpty
+            || !overrides.isEmpty
+            || !memories.isEmpty
+            || !dismissedKeys.isEmpty
+            || !deletedIDs.isEmpty
+            || tags != ActivityTag.defaults
+            || summaryHostUpdatedAt != nil
+            || reportLanguageUpdatedAt != nil
     }
 
     var sortedTags: [ActivityTag] {
@@ -455,6 +485,32 @@ struct TimeAuditConfig: Codable, Equatable, Sendable {
             }
         }
 
+        let mergedHost: (id: String?, updatedAt: Date?) = {
+            switch (summaryHostUpdatedAt, remote.summaryHostUpdatedAt) {
+            case (let l?, let r?):
+                return r > l ? (remote.summaryHostDeviceID, r) : (summaryHostDeviceID, l)
+            case (nil, let r?):
+                return (remote.summaryHostDeviceID, r)
+            case (let l?, nil):
+                return (summaryHostDeviceID, l)
+            case (nil, nil):
+                return (nil, nil)
+            }
+        }()
+
+        let mergedLanguage: (value: String?, updatedAt: Date?) = {
+            switch (reportLanguageUpdatedAt, remote.reportLanguageUpdatedAt) {
+            case (let l?, let r?):
+                return r > l ? (remote.reportLanguage, r) : (reportLanguage, l)
+            case (nil, let r?):
+                return (remote.reportLanguage, r)
+            case (let l?, nil):
+                return (reportLanguage, l)
+            case (nil, nil):
+                return (nil, nil)
+            }
+        }()
+
         return TimeAuditConfig(
             version: max(version, remote.version),
             updatedAt: max(updatedAt, remote.updatedAt),
@@ -463,7 +519,11 @@ struct TimeAuditConfig: Codable, Equatable, Sendable {
             overrides: mergedOverrides,
             memories: mergedMemories,
             dismissedKeys: mergedDismissed,
-            deletedIDs: combinedDeleted
+            deletedIDs: combinedDeleted,
+            summaryHostDeviceID: mergedHost.id,
+            summaryHostUpdatedAt: mergedHost.updatedAt,
+            reportLanguage: mergedLanguage.value,
+            reportLanguageUpdatedAt: mergedLanguage.updatedAt
         )
     }
 

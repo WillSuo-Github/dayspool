@@ -10,7 +10,23 @@ final class JournalStore: @unchecked Sendable {
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     struct DatabaseError: LocalizedError {
-        var errorDescription: String? { "DaySpool could not open or update its local journal." }
+        let code: Int32?
+        let detail: String?
+
+        init(code: Int32? = nil, detail: String? = nil) {
+            self.code = code
+            self.detail = detail
+        }
+
+        var errorDescription: String? {
+            if let detail, !detail.isEmpty {
+                if let code {
+                    return "DaySpool could not open or update its local journal (SQLite \(code): \(detail))."
+                }
+                return "DaySpool could not open or update its local journal (\(detail))."
+            }
+            return "DaySpool could not open or update its local journal."
+        }
     }
 
     static var dataDirectoryURL: URL? {
@@ -40,8 +56,9 @@ final class JournalStore: @unchecked Sendable {
         var handle: OpaquePointer?
         let result = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
         guard result == SQLITE_OK, let handle else {
+            let message = handle.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) }
             sqlite3_close(handle)
-            throw DatabaseError()
+            throw DatabaseError(code: result, detail: message)
         }
         db = handle
         do {
@@ -49,7 +66,7 @@ final class JournalStore: @unchecked Sendable {
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
             }
             try script("""
-                PRAGMA busy_timeout = 5000;
+                PRAGMA busy_timeout = 15000;
                 PRAGMA foreign_keys = ON;
                 PRAGMA secure_delete = ON;
                 PRAGMA temp_store = MEMORY;
@@ -898,10 +915,16 @@ final class JournalStore: @unchecked Sendable {
         }
     }
 
+    private func currentDatabaseError(fallback: String? = nil) -> DatabaseError {
+        let code = sqlite3_errcode(db)
+        let msg = sqlite3_errmsg(db).map { String(cString: $0) } ?? fallback
+        return DatabaseError(code: code == SQLITE_OK ? nil : code, detail: msg)
+    }
+
     private func script(_ sql: String) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw DatabaseError() }
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw currentDatabaseError() }
     }
 
     private func execute(_ sql: String, _ values: [Any?] = []) throws {
@@ -913,7 +936,7 @@ final class JournalStore: @unchecked Sendable {
         defer { lock.unlock() }
         var prepared: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK, let statement = prepared else {
-            throw DatabaseError()
+            throw currentDatabaseError()
         }
         defer { sqlite3_finalize(statement) }
         for (i, value) in values.enumerated() {
@@ -925,16 +948,16 @@ final class JournalStore: @unchecked Sendable {
             case let value as Date: result = sqlite3_bind_double(statement, index, value.timeIntervalSince1970)
             case let value as Int: result = sqlite3_bind_int64(statement, index, Int64(value))
             case nil: result = sqlite3_bind_null(statement, index)
-            default: throw DatabaseError()
+            default: throw DatabaseError(detail: "unsupported SQLite bind parameter")
             }
-            guard result == SQLITE_OK else { throw DatabaseError() }
+            guard result == SQLITE_OK else { throw currentDatabaseError() }
         }
         var rows: [T] = []
         while true {
             switch sqlite3_step(statement) {
             case SQLITE_ROW: if let value = row(statement) { rows.append(value) }
             case SQLITE_DONE: return rows
-            default: throw DatabaseError()
+            default: throw currentDatabaseError()
             }
         }
     }

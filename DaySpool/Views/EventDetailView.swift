@@ -5,23 +5,32 @@ struct EventDetailView: View {
     let event: JournalEvent
     let model: DaySpoolModel
     var onDelete: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var colorScheme
     @State private var childEvents: [JournalEvent] = []
     @State private var loadingChildren = false
+    @State private var showEntrance = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 16) {
                 headerCard
+                    .staggeredCardEntrance(isShowing: showEntrance, index: 0, baseOffset: 14, offsetIncrement: 14, duration: 0.42, bounce: 0.18)
+
                 metadataStrip
+                    .staggeredCardEntrance(isShowing: showEntrance, index: 1, baseOffset: 14, offsetIncrement: 14, duration: 0.42, bounce: 0.18)
 
                 if let change = event.fileChange {
                     fileDetailsCard(change)
+                        .staggeredCardEntrance(isShowing: showEntrance, index: 2, baseOffset: 14, offsetIncrement: 14, duration: 0.42, bounce: 0.18)
                 } else if let ocr = event.structuredOCR {
                     structuredOCRCard(ocr)
+                        .staggeredCardEntrance(isShowing: showEntrance, index: 2, baseOffset: 14, offsetIncrement: 14, duration: 0.42, bounce: 0.18)
                 } else if !event.body.isEmpty {
-                    contentCard(title: event.kind == .edit ? "Captured Text Edit" : "Recognized Screen Text",
-                                text: event.body,
-                                tint: event.kind.tint)
+                    contentCard(
+                        title: event.kind == .edit ? "Captured Text Edit" : "Recognized Screen Text",
+                        text: event.body
+                    )
+                    .staggeredCardEntrance(isShowing: showEntrance, index: 2, baseOffset: 14, offsetIncrement: 14, duration: 0.42, bounce: 0.18)
                 }
 
                 if event.kind == .activity {
@@ -30,11 +39,17 @@ struct EventDetailView: View {
 
                 footerActions
             }
-            .padding(20)
+            .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DaySpoolPalette.canvasBackground(for: colorScheme))
         .task(id: event.id) {
+            showEntrance = false
+            Task {
+                try? await Task.sleep(for: .milliseconds(25))
+                guard !Task.isCancelled else { return }
+                showEntrance = true
+            }
             guard event.kind == .activity else {
                 childEvents = []
                 return
@@ -48,7 +63,7 @@ struct EventDetailView: View {
     // MARK: - Header
 
     private var headerCard: some View {
-        SurfaceCard(padding: 16) {
+        SurfaceCard(padding: 18, cornerRadius: DaySpoolRadius.panel) {
             HStack(alignment: .top, spacing: 14) {
                 if let change = event.fileChange {
                     FileIconView(path: change.path, isBatch: change.action == .batch, size: 42)
@@ -57,22 +72,27 @@ struct EventDetailView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        StatusPill(text: event.kind.title, icon: event.kind.icon, tint: event.kind.tint)
+                    HStack(spacing: 6) {
+                        StatusPill(text: event.kind.title, tone: .dot(event.kind.tint))
                         if let change = event.fileChange {
-                            StatusPill(text: change.action.shortLabel, icon: change.action.icon, tint: change.action.tint)
+                            StatusPill(
+                                text: change.action.shortLabel,
+                                icon: change.action.icon,
+                                tone: change.action == .removed ? .error : (change.action == .incomplete ? .warning : .neutral)
+                            )
                         } else if event.kind == .activity {
-                            StatusPill(text: DurationFormatter.detailed(event.duration), icon: "timer", tint: .secondary)
+                            StatusPill(text: DurationFormatter.detailed(event.duration), icon: "timer", tone: .ink)
                         }
                     }
 
                     Text(verbatim: event.fileChange?.name ?? event.appName)
-                        .font(.title3.weight(.semibold))
+                        .font(.dayspool(size: 19, weight: .bold))
+                        .tracking(-0.3)
                         .textSelection(.enabled)
 
                     if !event.window.isEmpty {
                         Text(verbatim: event.window)
-                            .font(.callout)
+                            .font(.dayspool(size: 13))
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                             .lineLimit(4)
@@ -84,48 +104,29 @@ struct EventDetailView: View {
     }
 
     private var metadataStrip: some View {
-        SurfaceCard(padding: 12, cornerRadius: 10) {
+        SurfaceCard(padding: 14, cornerRadius: 12) {
             HStack(spacing: 18) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Started")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                    Text(event.start.formatted(date: .abbreviated, time: .standard))
-                        .font(.caption.weight(.medium).monospacedDigit())
-                }
+                metaColumn(label: "STARTED", value: event.start.formatted(date: .abbreviated, time: .standard), monospaced: true)
 
                 if event.end > event.start {
-                    Divider().frame(height: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Ended")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                        Text(event.end.formatted(date: .omitted, time: .standard))
-                            .font(.caption.weight(.medium).monospacedDigit())
-                    }
+                    dividerRule
+                    metaColumn(label: "ENDED", value: event.end.formatted(date: .omitted, time: .standard), monospaced: true)
                 }
 
                 if let deviceName = event.deviceName, !deviceName.isEmpty {
-                    Divider().frame(height: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Device")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                        Label(deviceName, systemImage: "laptopcomputer")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    dividerRule
+                    metaColumn(label: "DEVICE", value: deviceName, monospaced: false)
                 }
 
                 if !event.bundleID.isEmpty && event.bundleID != "local.files" {
-                    Divider().frame(height: 24)
+                    dividerRule
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Bundle ID")
-                            .font(.caption2)
+                        Text("BUNDLE ID")
+                            .font(.dayspool(size: 9.5, weight: .semibold))
+                            .tracking(0.7)
                             .foregroundStyle(.tertiary)
                         Text(event.bundleID)
-                            .font(.caption.monospaced())
+                            .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -137,41 +138,65 @@ struct EventDetailView: View {
         }
     }
 
+    private func metaColumn(label: String, value: String, monospaced: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.dayspool(size: 9.5, weight: .semibold))
+                .tracking(0.7)
+                .foregroundStyle(.tertiary)
+            Text(value)
+                .font(.dayspool(size: 12, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(monospaced ? .primary : .secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private var dividerRule: some View {
+        Rectangle()
+            .fill(DaySpoolPalette.hairline(for: colorScheme))
+            .frame(width: 0.75, height: 24)
+    }
+
     // MARK: - File Details
 
     private func fileDetailsCard(_ change: FileChange) -> some View {
-        SurfaceCard(padding: 16) {
+        SurfaceCard(padding: 18) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("File Details")
-                    .font(.headline)
-
-                Text(change.action.title)
-                    .font(.subheadline.weight(.medium))
+                DaySpoolSectionHeader("File Details", subtitle: change.action.title)
 
                 if let path = change.path {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Path")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("PATH")
+                            .font(.dayspool(size: 9.5, weight: .semibold))
+                            .tracking(0.7)
+                            .foregroundStyle(.tertiary)
                         Text(verbatim: path)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                             .textSelection(.enabled)
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(
+                                DaySpoolPalette.subtleSurface(for: colorScheme),
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(DaySpoolPalette.hairline(for: colorScheme), lineWidth: DaySpoolRadius.hairline)
+                            }
                     }
                 }
 
                 if change.notifications > 1 {
                     Label("\(change.notifications) filesystem notifications merged", systemImage: "square.stack.3d.up")
-                        .font(.callout)
+                        .font(.dayspool(size: 12.5))
                         .foregroundStyle(.secondary)
                 }
 
                 if change.action == .incomplete {
                     Label("Some disk events were skipped during a heavy burst of filesystem activity.", systemImage: "exclamationmark.triangle")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
+                        .font(.dayspool(size: 12.5))
+                        .foregroundStyle(DaySpoolPalette.warningInk(for: colorScheme))
                 }
 
                 if let path = change.path {
@@ -182,10 +207,10 @@ struct EventDetailView: View {
                             } label: {
                                 Label("Reveal in Finder", systemImage: "folder")
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(DaySpoolPrimaryPillButtonStyle())
                             .controlSize(.small)
                         } else {
-                            StatusPill(text: "File no longer on disk", icon: "questionmark.folder", tint: .secondary)
+                            StatusPill(text: "File no longer on disk", icon: "questionmark.folder", tone: .neutral)
                         }
                         CopyButton(text: path, label: "Copy Path")
                     }
@@ -199,41 +224,45 @@ struct EventDetailView: View {
 
     private func structuredOCRCard(_ ocr: StructuredOCR) -> some View {
         let primary = ocr.primaryText
-        return SurfaceCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("Recognized Screen Text", systemImage: event.kind.icon)
-                        .font(.headline)
-                        .foregroundStyle(event.kind.tint)
-                    StatusPill(text: "Structured", tint: event.kind.tint)
+        return SurfaceCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text("Recognized Screen Text")
+                        .font(.dayspool(size: 14.5, weight: .semibold))
+                    StatusPill(text: "Structured", tone: .neutral)
                     Spacer()
                     Text("\(primary.count) chars")
-                        .font(.caption.monospacedDigit())
+                        .font(.dayspool(size: 11.5))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                     CopyButton(text: primary)
                 }
-                Divider()
-                StructuredOCRBodyView(ocr: ocr, font: .body)
+                Rectangle()
+                    .fill(DaySpoolPalette.hairline(for: colorScheme))
+                    .frame(height: 0.75)
+                StructuredOCRBodyView(ocr: ocr, font: .dayspool(size: 13.5))
             }
         }
     }
 
-    private func contentCard(title: String, text: String, tint: Color) -> some View {
-        SurfaceCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label(title, systemImage: event.kind.icon)
-                        .font(.headline)
-                        .foregroundStyle(tint)
+    private func contentCard(title: String, text: String) -> some View {
+        SurfaceCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .font(.dayspool(size: 14.5, weight: .semibold))
                     Spacer()
                     Text("\(text.count) chars")
-                        .font(.caption.monospacedDigit())
+                        .font(.dayspool(size: 11.5))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                     CopyButton(text: text)
                 }
-                Divider()
+                Rectangle()
+                    .fill(DaySpoolPalette.hairline(for: colorScheme))
+                    .frame(height: 0.75)
                 Text(verbatim: text)
-                    .font(.system(.body, design: .default))
+                    .font(.dayspool(size: 13.5))
                     .textSelection(.enabled)
                     .lineSpacing(4)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -241,7 +270,7 @@ struct EventDetailView: View {
         }
     }
 
-    // MARK: - Attached Session Context (Text Edits & OCR inside an Activity)
+    // MARK: - Attached Session Context
 
     @ViewBuilder
     private var sessionContextSection: some View {
@@ -249,24 +278,22 @@ struct EventDetailView: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Loading captured context for this session…")
-                    .font(.caption)
+                    .font(.dayspool(size: 12))
                     .foregroundStyle(.secondary)
             }
         } else if !childEvents.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Captured During This Session")
-                        .font(.headline)
-                    StatusPill(text: "\(childEvents.count)", tint: .secondary)
-                    Spacer()
-                }
+                DaySpoolSectionHeader("Captured During This Session", count: childEvents.count)
+                    .padding(.horizontal, 2)
+
                 ForEach(childEvents) { child in
-                    SurfaceCard(padding: 14, cornerRadius: 10) {
+                    SurfaceCard(padding: 14, cornerRadius: 12) {
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                StatusPill(text: child.kind.title, icon: child.kind.icon, tint: child.kind.tint)
+                            HStack(spacing: 8) {
+                                StatusPill(text: child.kind.title, tone: .dot(child.kind.tint))
                                 Text(child.start.formatted(date: .omitted, time: .standard))
-                                    .font(.caption.monospacedDigit())
+                                    .font(.dayspool(size: 11.5))
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 if !child.body.isEmpty {
@@ -274,10 +301,10 @@ struct EventDetailView: View {
                                 }
                             }
                             if let ocr = child.structuredOCR {
-                                StructuredOCRBodyView(ocr: ocr, font: .callout)
+                                StructuredOCRBodyView(ocr: ocr, font: .dayspool(size: 13))
                             } else if !child.body.isEmpty {
                                 Text(verbatim: child.body)
-                                    .font(.callout)
+                                    .font(.dayspool(size: 13))
                                     .textSelection(.enabled)
                                     .lineSpacing(3)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -300,7 +327,7 @@ struct EventDetailView: View {
                 } label: {
                     Label(excluded ? "App Excluded" : "Exclude \(event.appName)", systemImage: excluded ? "eye.slash.fill" : "eye.slash")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(DaySpoolSecondaryPillButtonStyle())
                 .controlSize(.small)
                 .disabled(excluded)
             }
@@ -311,7 +338,7 @@ struct EventDetailView: View {
                 Button(role: .destructive, action: onDelete) {
                     Label("Delete Record", systemImage: "trash")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(DaySpoolDestructivePillButtonStyle())
                 .controlSize(.small)
             }
         }
@@ -322,6 +349,7 @@ struct EventDetailView: View {
 struct StructuredOCRBodyView: View {
     let ocr: StructuredOCR
     var font: Font = .caption
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showChrome = false
 
     private var chromeLineCount: Int {
@@ -335,20 +363,21 @@ struct StructuredOCRBodyView: View {
                     .font(font)
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
-                    .lineSpacing(3)
+                    .lineSpacing(3.5)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if !ocr.secondary.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Secondary Pane")
-                        .font(.caption2.weight(.semibold))
+                    Text("SECONDARY PANE")
+                        .font(.dayspool(size: 9.5, weight: .semibold))
+                        .tracking(0.6)
                         .foregroundStyle(.tertiary)
                     Text(verbatim: ocr.secondary.joined(separator: "\n"))
-                        .font(.caption)
+                        .font(.dayspool(size: 12))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
-                        .lineSpacing(2)
+                        .lineSpacing(2.5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.top, ocr.main.isEmpty ? 0 : 4)
@@ -363,7 +392,7 @@ struct StructuredOCRBodyView: View {
                             .padding(.top, 6)
                     } label: {
                         Text("Window Chrome · \(chromeLineCount) \(chromeLineCount == 1 ? "line" : "lines")")
-                            .font(.caption2.weight(.medium))
+                            .font(.dayspool(size: 11, weight: .medium))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -375,11 +404,12 @@ struct StructuredOCRBodyView: View {
         VStack(alignment: .leading, spacing: 6) {
             if !ocr.header.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Header")
-                        .font(.caption2.weight(.semibold))
+                    Text("HEADER")
+                        .font(.dayspool(size: 9.5, weight: .semibold))
+                        .tracking(0.6)
                         .foregroundStyle(.tertiary)
                     Text(verbatim: ocr.header.joined(separator: " · "))
-                        .font(.caption2)
+                        .font(.dayspool(size: 11))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -387,18 +417,22 @@ struct StructuredOCRBodyView: View {
             }
             if !ocr.sidebar.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Sidebar")
-                        .font(.caption2.weight(.semibold))
+                    Text("SIDEBAR")
+                        .font(.dayspool(size: 9.5, weight: .semibold))
+                        .tracking(0.6)
                         .foregroundStyle(.tertiary)
                     Text(verbatim: ocr.sidebar.joined(separator: "\n"))
-                        .font(.caption2)
+                        .font(.dayspool(size: 11))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
-        .padding(8)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(9)
+        .background(
+            DaySpoolPalette.subtleSurface(for: colorScheme),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
     }
 }
