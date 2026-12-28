@@ -368,7 +368,7 @@ struct DaySpoolStaggeredCardEntranceModifier: ViewModifier {
             .opacity(shown ? 1 : 0)
             .offset(y: shown ? 0 : yOffset)
             .animation(
-                reduceMotion
+                (reduceMotion || !shown)
                     ? nil
                     : DaySpoolMotion.cardEntrance(duration: duration, bounce: bounce)
                         .delay(Double(clamped) * delayStep),
@@ -500,13 +500,13 @@ struct DaySpoolListSettlingModifier: ViewModifier {
 struct DaySpoolListRevealModifier: ViewModifier {
     let index: Int
 
-    private static let entranceDuration: TimeInterval = 0.46
+    private static let entranceDuration: TimeInterval = 0.44
     private static let entranceBounce: Double = 0.22
-    private static let baseOffset: CGFloat = 16
-    private static let offsetStep: CGFloat = 5
+    private static let baseOffset: CGFloat = 14
+    private static let offsetStep: CGFloat = 4
     private static let maxStaggerOffsetCount: Int = 6
-    private static let staggerStep: Double = 0.022
-    private static let maxStagger: Double = 0.16
+    private static let staggerStep: Double = 0.018
+    private static let maxStagger: Double = 0.14
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.daySpoolRevealGeneration) private var revealGeneration
@@ -616,6 +616,7 @@ struct DaySpoolCardRimModifier: ViewModifier {
                         radius: isSelected || isHovered ? 11 : 4,
                         y: isSelected || isHovered ? 4 : 1.5
                     )
+                    .animation(DaySpoolMotion.hover, value: isHovered)
             }
             .overlay {
                 shape
@@ -628,9 +629,8 @@ struct DaySpoolCardRimModifier: ViewModifier {
                         lineWidth: isSelected ? 1.5 : DaySpoolRadius.hairline
                     )
                     .allowsHitTesting(false)
+                    .animation(DaySpoolMotion.hover, value: isHovered)
             }
-            .animation(DaySpoolMotion.hover, value: isHovered)
-            .animation(DaySpoolMotion.stateChange, value: isSelected)
     }
 
     private var shadowOpacity: Double {

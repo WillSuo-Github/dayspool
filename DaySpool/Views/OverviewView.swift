@@ -110,9 +110,7 @@ struct OverviewView: View {
             }
 
             Button {
-                withAnimation(DaySpoolMotion.stateChange) {
-                    model.jumpToTimeline()
-                }
+                model.jumpToTimeline()
             } label: {
                 Label("Open Timeline", systemImage: "list.bullet.rectangle")
             }
@@ -164,9 +162,7 @@ struct OverviewView: View {
                     .frame(maxWidth: 400)
                 if let recentDay = model.activeDays.first(where: { !model.localCalendar.isDate($0, inSameDayAs: model.selectedDate) }) {
                     Button {
-                        withAnimation(DaySpoolMotion.stateChange) {
-                            model.selectedDate = recentDay
-                        }
+                        model.selectedDate = recentDay
                     } label: {
                         Label("Jump to \(recentDay.formatted(.dateTime.month(.abbreviated).day().year()))", systemImage: "arrow.uturn.backward")
                     }
@@ -235,9 +231,7 @@ struct OverviewView: View {
                 ) {
                     if !model.clarifications.isEmpty {
                         Button {
-                            withAnimation(DaySpoolMotion.stateChange) {
-                                model.activeSection = .assistant
-                            }
+                            model.activeSection = .assistant
                         } label: {
                             HStack(spacing: 5) {
                                 Circle()
@@ -531,9 +525,7 @@ struct OverviewView: View {
                 DaySpoolSectionHeader("AI Highlights") {
                     if let preferred {
                         Button("View All") {
-                            withAnimation(DaySpoolMotion.stateChange) {
-                                model.activeSection = .reports(preferred.period.kind)
-                            }
+                            model.activeSection = .reports(preferred.period.kind)
                         }
                         .buttonStyle(.plain)
                         .font(.dayspool(size: 12, weight: .medium))

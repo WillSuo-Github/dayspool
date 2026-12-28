@@ -44,7 +44,9 @@ struct EventDetailView: View {
         }
         .background(DaySpoolPalette.canvasBackground(for: colorScheme))
         .task(id: event.id) {
-            showEntrance = false
+            var tx = Transaction(animation: nil)
+            tx.disablesAnimations = true
+            withTransaction(tx) { showEntrance = false }
             Task {
                 try? await Task.sleep(for: .milliseconds(25))
                 guard !Task.isCancelled else { return }

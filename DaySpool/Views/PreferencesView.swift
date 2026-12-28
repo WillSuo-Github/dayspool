@@ -110,9 +110,7 @@ struct PreferencesView: View {
         let shape = Capsule(style: .continuous)
 
         return Button {
-            withAnimation(DaySpoolMotion.stateChange) {
-                selectedCategoryRaw = category.rawValue
-            }
+            selectedCategoryRaw = category.rawValue
         } label: {
             HStack(spacing: DaySpoolSidebarMetrics.iconLabelSpacing) {
                 Image(systemName: category.systemImage)
@@ -169,12 +167,10 @@ struct PreferencesView: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(DaySpoolMotion.hover) {
-                if hovering {
-                    hoveredCategory = category
-                } else if hoveredCategory == category {
-                    hoveredCategory = nil
-                }
+            if hovering {
+                hoveredCategory = category
+            } else if hoveredCategory == category {
+                hoveredCategory = nil
             }
         }
         .staggeredCardEntrance(
@@ -228,8 +224,11 @@ struct PreferencesView: View {
         }
         .background(DaySpoolPalette.canvasBackground(for: colorScheme).ignoresSafeArea())
         .navigationTitle(activeCategory.title)
+        .id(activeCategory)
         .task(id: activeCategory) {
-            showPaneEntrance = false
+            var tx = Transaction(animation: nil)
+            tx.disablesAnimations = true
+            withTransaction(tx) { showPaneEntrance = false }
             try? await Task.sleep(for: .milliseconds(20))
             guard !Task.isCancelled else { return }
             showPaneEntrance = true

@@ -208,9 +208,7 @@ struct JournalView: View {
         let shape = Capsule(style: .continuous)
 
         return Button {
-            withAnimation(DaySpoolMotion.stateChange) {
-                model.activeSection = section
-            }
+            model.activeSection = section
         } label: {
             HStack(spacing: DaySpoolSidebarMetrics.iconLabelSpacing) {
                 Image(systemName: icon)
@@ -283,12 +281,10 @@ struct JournalView: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(DaySpoolMotion.hover) {
-                if hovering {
-                    hoveredSidebarSection = section
-                } else if hoveredSidebarSection == section {
-                    hoveredSidebarSection = nil
-                }
+            if hovering {
+                hoveredSidebarSection = section
+            } else if hoveredSidebarSection == section {
+                hoveredSidebarSection = nil
             }
         }
         .staggeredCardEntrance(
@@ -389,7 +385,7 @@ struct JournalView: View {
     private var dateNavigator: some View {
         HStack(spacing: 2) {
             Button {
-                withAnimation(DaySpoolMotion.stateChange) { model.goToPreviousDay() }
+                model.goToPreviousDay()
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.dayspool(size: 11.5, weight: .semibold))
@@ -415,7 +411,7 @@ struct JournalView: View {
             }
 
             Button {
-                withAnimation(DaySpoolMotion.stateChange) { model.goToNextDay() }
+                model.goToNextDay()
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.dayspool(size: 11.5, weight: .semibold))
@@ -425,7 +421,7 @@ struct JournalView: View {
 
             if !model.isViewingToday || model.showAllDates {
                 Button("Today") {
-                    withAnimation(DaySpoolMotion.stateChange) { model.goToToday() }
+                    model.goToToday()
                 }
                 .font(.dayspool(size: 11.5, weight: .semibold))
             }
@@ -499,12 +495,15 @@ struct JournalView: View {
             OverviewView(model: model)
         case .timeline:
             timelineWorkspace(isFilesOnly: false)
+                .id("timeline")
         case .files:
             timelineWorkspace(isFilesOnly: true)
+                .id("files")
         case .assistant:
             AssistantView(model: model)
         case .reports(let kind):
             ReportsView(model: model, kind: kind, selectedID: $reportID)
+                .id(kind)
         }
     }
 
@@ -555,6 +554,7 @@ struct JournalView: View {
                         onDeleteBlock: { pendingDeleteBlock = selectedBlock },
                         onDeleteEvent: { pendingDelete = $0 }
                     )
+                    .id(selectedBlock.id)
                     .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     emptyDetailPane(
@@ -567,6 +567,7 @@ struct JournalView: View {
                 EventDetailView(event: selected, model: model) {
                     pendingDelete = selected
                 }
+                .id(selected.id)
                 .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 emptyDetailPane(
@@ -613,9 +614,7 @@ struct JournalView: View {
                                     event: event,
                                     isSelected: eventID == event.id,
                                     onSelect: {
-                                        withAnimation(DaySpoolMotion.stateChange) {
-                                            eventID = event.id
-                                        }
+                                        eventID = event.id
                                     }
                                 )
                                 .daySpoolListReveal(index: idx)
@@ -707,9 +706,7 @@ struct JournalView: View {
                 )
 
                 Button {
-                    withAnimation(DaySpoolMotion.stateChange) {
-                        model.showAllDates.toggle()
-                    }
+                    model.showAllDates.toggle()
                 } label: {
                     Text("All Dates")
                         .font(.dayspool(size: 11.5, weight: model.showAllDates ? .semibold : .medium))
@@ -747,9 +744,7 @@ struct JournalView: View {
                                 ForEach(EventKind.allCases) { kind in
                                     let active = model.timelineKinds.contains(kind)
                                     Button {
-                                        withAnimation(DaySpoolMotion.stateChange) {
-                                            model.toggleTimelineKind(kind)
-                                        }
+                                        model.toggleTimelineKind(kind)
                                     } label: {
                                         HStack(spacing: 5) {
                                             Circle()
@@ -790,18 +785,14 @@ struct JournalView: View {
 
                             if let appName = model.selectedAppFilterName ?? model.selectedAppFilter {
                                 filterChip("App: \(appName)") {
-                                    withAnimation(DaySpoolMotion.stateChange) {
-                                        model.selectedAppFilter = nil
-                                        model.selectedAppFilterName = nil
-                                    }
+                                    model.selectedAppFilter = nil
+                                    model.selectedAppFilterName = nil
                                 }
                             }
 
                             if let hour = model.selectedHourFilter {
                                 filterChip(DurationFormatter.hourRange(hour)) {
-                                    withAnimation(DaySpoolMotion.stateChange) {
-                                        model.selectedHourFilter = nil
-                                    }
+                                    model.selectedHourFilter = nil
                                 }
                             }
                         }

@@ -25,7 +25,7 @@ struct ReportsView: View {
     }
 
     var body: some View {
-        let selected = reports.first { $0.id == selectedID }
+        let selected = reports.first { $0.id == selectedID } ?? reports.first
         VStack(spacing: 0) {
             actionHeader
             Rectangle()
@@ -61,7 +61,7 @@ struct ReportsView: View {
                 emptyReportsState
             } else {
                 HSplitView {
-                    reportListPane
+                    reportListPane(selectedReportID: selected?.id)
                         .frame(minWidth: 250, idealWidth: 295, maxWidth: 350)
 
                     if let selected {
@@ -277,18 +277,16 @@ struct ReportsView: View {
 
     // MARK: - Custom Monochrome Report List Pane
 
-    private var reportListPane: some View {
+    private func reportListPane(selectedReportID: String?) -> some View {
         ScrollView {
             LazyVStack(spacing: 6) {
                 ForEach(Array(reports.enumerated()), id: \.element.id) { index, report in
                     ReportListCard(
                         report: report,
-                        isSelected: selectedID == report.id,
+                        isSelected: selectedReportID == report.id,
                         isGenerating: model.generating && model.generatingPeriodID == report.period.id
                     ) {
-                        withAnimation(DaySpoolMotion.stateChange) {
-                            selectedID = report.id
-                        }
+                        selectedID = report.id
                     }
                     .daySpoolListReveal(index: index)
                     .contextMenu {
@@ -556,8 +554,11 @@ struct ReportsView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .background(DaySpoolPalette.canvasBackground(for: colorScheme))
+            .id(report.id)
             .task(id: report.id) {
-                showDetailEntrance = false
+                var tx = Transaction(animation: nil)
+                tx.disablesAnimations = true
+                withTransaction(tx) { showDetailEntrance = false }
                 try? await Task.sleep(for: .milliseconds(25))
                 guard !Task.isCancelled else { return }
                 showDetailEntrance = true

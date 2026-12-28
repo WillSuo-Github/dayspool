@@ -37,9 +37,7 @@ struct TimelineStoryFeedView: View {
                             isFirst: isFirst,
                             isLast: isLast,
                             onSelect: {
-                                withAnimation(DaySpoolMotion.stateChange) {
-                                    selectedBlockID = block.id
-                                }
+                                selectedBlockID = block.id
                             },
                             onFilterApp: {
                                 model.selectedAppFilter = block.bundleID
@@ -358,7 +356,9 @@ struct ActivityBlockDetailView: View {
         .background(DaySpoolPalette.canvasBackground(for: colorScheme))
         .task(id: block.id) {
             showOCR = false
-            showEntrance = false
+            var tx = Transaction(animation: nil)
+            tx.disablesAnimations = true
+            withTransaction(tx) { showEntrance = false }
             try? await Task.sleep(for: .milliseconds(25))
             guard !Task.isCancelled else { return }
             showEntrance = true
