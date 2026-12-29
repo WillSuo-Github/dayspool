@@ -104,13 +104,20 @@ struct ProjectCategoryRules: Equatable, Sendable {
     func classify(project: String, update: String = "", fallback: ReportContent.Category = .other) -> ReportContent.Category {
         guard !isEmpty else { return fallback }
         let projectLower = project.lowercased()
-        let updateLower = update.lowercased()
 
         func bestMatchLength(in keywords: [String], text: String) -> Int {
-            keywords.reduce(0) { best, raw in
-                let kw = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                guard !kw.isEmpty, text.contains(kw) else { return best }
-                return max(best, kw.count)
+            guard !text.isEmpty, !keywords.isEmpty else { return 0 }
+            var copy = text
+            return copy.withUTF8 { buf in
+                var best = 0
+                for raw in keywords {
+                    let kw = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard kw.count > best else { continue }
+                    if FastStringMatch.utf8Contains(buf, needle: Array(kw.utf8)) {
+                        best = kw.count
+                    }
+                }
+                return best
             }
         }
 
@@ -120,6 +127,7 @@ struct ProjectCategoryRules: Equatable, Sendable {
         if personalProject > workProject { return .personal }
         if workProject > 0 && personalProject > 0 { return fallback }
 
+        let updateLower = update.lowercased()
         let workUpdate = bestMatchLength(in: workKeywords, text: updateLower)
         let personalUpdate = bestMatchLength(in: personalKeywords, text: updateLower)
         if workUpdate > personalUpdate { return .work }

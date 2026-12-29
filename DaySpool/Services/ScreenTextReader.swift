@@ -48,7 +48,7 @@ enum ScreenTextReader {
         guard let window else { return nil }
         try Task.checkCancellation()
         let config = SCStreamConfiguration()
-        let scale = min(2, 2400 / max(window.frame.width, window.frame.height))
+        let scale = min(2, 1800 / max(window.frame.width, window.frame.height))
         config.width = max(1, Int(window.frame.width * scale))
         config.height = max(1, Int(window.frame.height * scale))
         config.showsCursor = false
@@ -61,7 +61,7 @@ enum ScreenTextReader {
         let worker = Task.detached(priority: .utility) { () throws -> Snapshot? in
             try Task.checkCancellation()
             let fingerprint = Self.fingerprint(image)
-            if let fingerprint, fingerprint == previous { return nil }
+            if let fingerprint, let previous, Self.fingerprintsAreSimilar(fingerprint, previous) { return nil }
             return Snapshot(fingerprint: fingerprint, structured: try recognize(in: image))
         }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
@@ -277,6 +277,30 @@ enum ScreenTextReader {
             return true
         }
         return succeeded ? pixels : nil
+    }
+
+    /// Treats tiny single-pixel perturbations (cursor blink, status-bar clock tick, subtle hover)
+    /// as visually unchanged so Vision OCR doesn't re-run every 15s on static windows, while
+    /// genuine text edits, scrolling, or new messages still trigger recognition immediately.
+    static func fingerprintsAreSimilar(_ lhs: Data, _ rhs: Data) -> Bool {
+        guard lhs.count == rhs.count, !lhs.isEmpty else { return false }
+        if lhs == rhs { return true }
+        var changedPixels = 0
+        var totalDiff = 0
+        lhs.withUnsafeBytes { aBuf in
+            rhs.withUnsafeBytes { bBuf in
+                let a = aBuf.bindMemory(to: UInt8.self)
+                let b = bBuf.bindMemory(to: UInt8.self)
+                for i in 0..<a.count {
+                    let diff = abs(Int(a[i]) - Int(b[i]))
+                    totalDiff += diff
+                    if diff >= 6 {
+                        changedPixels += 1
+                    }
+                }
+            }
+        }
+        return changedPixels <= 4 && totalDiff < lhs.count
     }
 
     private static func sameFrame(_ lhs: CGRect, _ rhs: CGRect) -> Bool {

@@ -595,12 +595,14 @@ final class JournalStore: @unchecked Sendable {
             """, [period.start, period.start, period.end, period.start, period.start, filesSince], row: Self.event)
     }
 
-    func enqueueClosed(now: Date, calendar: Calendar) throws {
+    @discardableResult
+    func enqueueClosed(now: Date, calendar: Calendar) throws -> Bool {
         guard let first = try query("SELECT MIN(start) FROM events", row: { row in
             sqlite3_column_type(row, 0) == SQLITE_NULL ? nil : Self.date(row, 0)
-        }).first else { return }
+        }).first else { return false }
         let scan = try query("SELECT value FROM metadata WHERE key = 'last_scan'", row: { Self.date($0, 0) }).first
         let begin = min(now, max(first, scan ?? first))
+        var insertedAny = false
         try transaction {
             for kind in ReportKind.activeCases {
                 for period in ReportCalendar.closedPeriods(kind: kind, first: begin, now: now, calendar: calendar) {
@@ -608,17 +610,27 @@ final class JournalStore: @unchecked Sendable {
                         SELECT 1 FROM events WHERE start < ? AND (start >= ? OR end > ?) LIMIT 1
                         """, [period.end, period.start, period.start], row: { _ in true }).first ?? false
                     if hasEvents {
-                        try enqueue(period)
+                        if try enqueueIfAbsent(period) {
+                            insertedAny = true
+                        }
                     }
                 }
             }
             try execute("INSERT OR REPLACE INTO metadata VALUES ('last_scan', ?)", [now])
         }
+        return insertedAny
     }
 
     func enqueue(_ period: ReportPeriod) throws {
+        _ = try enqueueIfAbsent(period)
+    }
+
+    private func enqueueIfAbsent(_ period: ReportPeriod) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         try execute("INSERT OR IGNORE INTO reports(id, kind, start, end) VALUES (?, ?, ?, ?)",
                     [period.id, period.kind.rawValue, period.start, period.end])
+        return sqlite3_changes(db) > 0
     }
 
     func due(now: Date, after cutoff: Date = .distantPast) throws -> StoredReport? {

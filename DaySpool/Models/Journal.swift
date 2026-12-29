@@ -402,12 +402,97 @@ struct TextDraftBuffer {
     }
 }
 
+enum FastStringMatch {
+    /// Lock-free UTF-8 substring check on already-lowercased strings.
+    /// Avoids Foundation's `localizedCaseInsensitiveContains`, which acquires a global
+    /// `LocaleCache` `os_unfair_lock` and invokes full ICU collation on every call.
+    @inline(__always)
+    static func utf8Contains(lowercasedHaystack haystack: String, lowercasedNeedleUTF8 needle: [UInt8]) -> Bool {
+        let needleCount = needle.count
+        guard needleCount > 0, haystack.utf8.count >= needleCount else { return false }
+        var copy = haystack
+        return copy.withUTF8 { hBuf in
+            guard let hPtr = hBuf.baseAddress, hBuf.count >= needleCount else { return false }
+            return needle.withUnsafeBufferPointer { nBuf in
+                guard let nPtr = nBuf.baseAddress else { return false }
+                return memmem(hPtr, hBuf.count, nPtr, needleCount) != nil
+            }
+        }
+    }
+
+    @inline(__always)
+    static func utf8Equals(_ haystack: UnsafeBufferPointer<UInt8>, needle: [UInt8]) -> Bool {
+        guard haystack.count == needle.count else { return false }
+        if haystack.isEmpty { return true }
+        guard let hPtr = haystack.baseAddress else { return false }
+        return needle.withUnsafeBufferPointer { nBuf in
+            guard let nPtr = nBuf.baseAddress else { return false }
+            return memcmp(hPtr, nPtr, haystack.count) == 0
+        }
+    }
+
+    @inline(__always)
+    static func utf8Contains(_ haystack: UnsafeBufferPointer<UInt8>, needle: [UInt8]) -> Bool {
+        let needleCount = needle.count
+        guard needleCount > 0, haystack.count >= needleCount, let hPtr = haystack.baseAddress else { return false }
+        return needle.withUnsafeBufferPointer { nBuf in
+            guard let nPtr = nBuf.baseAddress else { return false }
+            return memmem(hPtr, haystack.count, nPtr, needleCount) != nil
+        }
+    }
+
+    @inline(__always)
+    static func utf8Contains(lowercasedHaystack haystack: String, lowercasedNeedle needle: String) -> Bool {
+        let needleCount = needle.utf8.count
+        guard needleCount > 0, haystack.utf8.count >= needleCount else { return false }
+        var hCopy = haystack
+        var nCopy = needle
+        return hCopy.withUTF8 { hBuf in
+            guard let hPtr = hBuf.baseAddress, hBuf.count >= needleCount else { return false }
+            return nCopy.withUTF8 { nBuf in
+                guard let nPtr = nBuf.baseAddress else { return false }
+                return memmem(hPtr, hBuf.count, nPtr, needleCount) != nil
+            }
+        }
+    }
+
+    @inline(__always)
+    static func containsCaseInsensitive(_ haystack: String, _ needle: String) -> Bool {
+        guard !haystack.isEmpty, !needle.isEmpty else { return false }
+        return utf8Contains(lowercasedHaystack: haystack.lowercased(), lowercasedNeedle: needle.lowercased())
+    }
+
+    @inline(__always)
+    static func containsAnyCaseInsensitive(_ haystack: String, lowercasedNeedlesUTF8 needles: [[UInt8]]) -> Bool {
+        guard !haystack.isEmpty else { return false }
+        var lowered = haystack.lowercased()
+        return lowered.withUTF8 { hBuf in
+            guard let hPtr = hBuf.baseAddress else { return false }
+            let hCount = hBuf.count
+            for needle in needles {
+                let nCount = needle.count
+                guard nCount > 0, hCount >= nCount else { continue }
+                let found = needle.withUnsafeBufferPointer { nBuf -> Bool in
+                    guard let nPtr = nBuf.baseAddress else { return false }
+                    return memmem(hPtr, hCount, nPtr, nCount) != nil
+                }
+                if found { return true }
+            }
+            return false
+        }
+    }
+}
+
 enum ContentPolicy {
     private static let blocked = Set([
         "com.apple.Passwords", "com.apple.keychainaccess", "com.agilebits.onepassword7",
         "com.1password.1password", "com.bitwarden.desktop", "com.apple.SecurityAgent",
         "com.apple.loginwindow", "com.apple.systempreferences", "com.apple.systemuiserver"
     ].map { $0.lowercased() })
+
+    private static let privateTitleNeedles: [[UInt8]] = [
+        "incognito", "private browsing", "private window", "inprivate", "无痕", "隐私浏览", "私密浏览"
+    ].map { Array($0.utf8) }
 
     static func excludes(_ bundleID: String) -> Bool {
         let value = bundleID.lowercased()
@@ -416,7 +501,6 @@ enum ContentPolicy {
     }
 
     static func isPrivateTitle(_ title: String) -> Bool {
-        let markers = ["incognito", "private browsing", "private window", "inprivate", "无痕", "隐私浏览", "私密浏览"]
-        return markers.contains { title.localizedCaseInsensitiveContains($0) }
+        FastStringMatch.containsAnyCaseInsensitive(title, lowercasedNeedlesUTF8: privateTitleNeedles)
     }
 }

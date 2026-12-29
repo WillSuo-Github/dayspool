@@ -129,21 +129,25 @@ struct ClassificationRule: Codable, Equatable, Identifiable, Sendable {
     func matchScore(bundleID: String, appName: String, window: String, contextHint: String? = nil) -> Int? {
         let pat = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pat.isEmpty else { return nil }
-        if let filter = bundleFilter, !filter.isEmpty {
-            let bundleMatches = bundleID.caseInsensitiveCompare(filter) == .orderedSame
-                || bundleID.localizedCaseInsensitiveContains(filter)
+        let patLower = pat.lowercased()
+        let patUTF8 = Array(patLower.utf8)
+        let bundleLower = bundleID.lowercased()
+        if let filter = bundleFilter?.trimmingCharacters(in: .whitespacesAndNewlines), !filter.isEmpty {
+            let filterLower = filter.lowercased()
+            let bundleMatches = bundleLower == filterLower
+                || FastStringMatch.utf8Contains(lowercasedHaystack: bundleLower, lowercasedNeedle: filterLower)
             guard bundleMatches else { return nil }
         }
         let matched: Bool
         switch matchType {
         case .windowContains:
-            matched = (!window.isEmpty && window.localizedCaseInsensitiveContains(pat))
-                || (bundleFilter == nil && !appName.isEmpty && appName.localizedCaseInsensitiveContains(pat))
-                || (contextHint.map { $0.localizedCaseInsensitiveContains(pat) } ?? false)
+            matched = (!window.isEmpty && FastStringMatch.utf8Contains(lowercasedHaystack: window.lowercased(), lowercasedNeedleUTF8: patUTF8))
+                || (bundleFilter == nil && !appName.isEmpty && FastStringMatch.utf8Contains(lowercasedHaystack: appName.lowercased(), lowercasedNeedleUTF8: patUTF8))
+                || (contextHint.map { !$0.isEmpty && FastStringMatch.utf8Contains(lowercasedHaystack: $0.lowercased(), lowercasedNeedleUTF8: patUTF8) } ?? false)
         case .bundleEquals:
-            matched = bundleID.caseInsensitiveCompare(pat) == .orderedSame
+            matched = bundleLower == patLower
         case .appContains:
-            matched = !appName.isEmpty && appName.localizedCaseInsensitiveContains(pat)
+            matched = !appName.isEmpty && FastStringMatch.utf8Contains(lowercasedHaystack: appName.lowercased(), lowercasedNeedleUTF8: patUTF8)
         case .windowRegex:
             let haystack = window.isEmpty ? (contextHint ?? "") : window
             if haystack.isEmpty {
@@ -156,10 +160,10 @@ struct ClassificationRule: Codable, Equatable, Identifiable, Sendable {
             }
         case .projectContains:
             let subject = ActivitySubjectExtractor.extract(bundleID: bundleID, appName: appName, window: window)
-            matched = subject.displayName.localizedCaseInsensitiveContains(pat)
-                || window.localizedCaseInsensitiveContains(pat)
-                || appName.localizedCaseInsensitiveContains(pat)
-                || (contextHint.map { $0.localizedCaseInsensitiveContains(pat) } ?? false)
+            matched = FastStringMatch.utf8Contains(lowercasedHaystack: subject.displayName.lowercased(), lowercasedNeedleUTF8: patUTF8)
+                || FastStringMatch.utf8Contains(lowercasedHaystack: window.lowercased(), lowercasedNeedleUTF8: patUTF8)
+                || FastStringMatch.utf8Contains(lowercasedHaystack: appName.lowercased(), lowercasedNeedleUTF8: patUTF8)
+                || (contextHint.map { !$0.isEmpty && FastStringMatch.utf8Contains(lowercasedHaystack: $0.lowercased(), lowercasedNeedleUTF8: patUTF8) } ?? false)
         }
         guard matched else { return nil }
         return priority * 1000 + min(pat.count, 500)
@@ -183,10 +187,11 @@ struct ClassificationRule: Codable, Equatable, Identifiable, Sendable {
             }
             return nil
         case .windowContains, .projectContains, .appContains:
-            if project.localizedCaseInsensitiveContains(pat) {
+            let patUTF8 = Array(pat.lowercased().utf8)
+            if FastStringMatch.utf8Contains(lowercasedHaystack: project.lowercased(), lowercasedNeedleUTF8: patUTF8) {
                 return priority * 1000 + 200 + min(pat.count, 300)
             }
-            if update.localizedCaseInsensitiveContains(pat) {
+            if FastStringMatch.utf8Contains(lowercasedHaystack: update.lowercased(), lowercasedNeedleUTF8: patUTF8) {
                 return priority * 1000 + min(pat.count, 300)
             }
             return nil
@@ -897,78 +902,342 @@ struct TimeBreakdown: Equatable, Sendable {
     }
 }
 
-enum TimeBreakdownEngine {
-    static func compute(
-        samples: [ActivitySample],
-        in interval: DateInterval,
-        config: TimeAuditConfig,
-        legacyRules: ProjectCategoryRules = .empty
-    ) -> TimeBreakdown {
-        guard !samples.isEmpty else { return .empty }
+// MARK: - Compiled Lock-Free Batch Matcher & Single-Pass Analytics Engine
 
-        var totalSeconds: TimeInterval = 0
-        var classifiedSeconds: TimeInterval = 0
-        var unclassifiedSeconds: TimeInterval = 0
-        var blackBoxSeconds: TimeInterval = 0
+/// Pre-compiles rules, regexes, overrides, and legacy keywords once per analytics pass and
+/// memoizes subject extraction & rule classification by unique `(bundleID, appName, window, contextHint)`.
+/// Eliminates Foundation's global `LocaleCache` lock contention and avoids classifying identical
+/// window titles thousands of times over.
+final class TimeAuditMatcher {
+    private struct CompiledRule {
+        let matchType: ClassificationRule.MatchType
+        let tag: ActivityTag?
+        let score: Int
+        let order: Int
+        let patternLower: String
+        let patternUTF8: [UInt8]
+        let bundleFilterLower: String?
+        let bundleFilterUTF8: [UInt8]?
+        let regex: NSRegularExpression?
+    }
 
-        var byTag: [String: (tag: ActivityTag, seconds: TimeInterval)] = [:]
-        struct ProjectAcc {
-            let key: String
-            var displayName: String
-            var appName: String
-            var bundleID: String
-            var tagID: String?
-            var tagName: String?
-            var seconds: TimeInterval
-            var isBlackBox: Bool
+    private struct CompiledOverride {
+        let start: Date
+        let end: Date
+        let bundleIDLower: String
+        let tag: ActivityTag?
+    }
+
+    private struct CompiledKeyword {
+        let utf8: [UInt8]
+        let length: Int
+    }
+
+    private struct SubjectKey: Hashable {
+        let bundleID: String
+        let appName: String
+        let window: String
+    }
+
+    private struct RuleKey: Hashable {
+        let bundleID: String
+        let appName: String
+        let window: String
+        let contextHint: String?
+    }
+
+    private let compiledRules: [CompiledRule]
+    private let compiledOverrides: [CompiledOverride]
+    private let overrideMinStart: Date
+    private let overrideMaxEnd: Date
+    private let hasOverrides: Bool
+
+    private let workKeywords: [CompiledKeyword]
+    private let personalKeywords: [CompiledKeyword]
+    private let hasLegacyRules: Bool
+    private let legacyWorkTag: ActivityTag?
+    private let legacyPersonalTag: ActivityTag?
+
+    private var subjectCache: [SubjectKey: ExtractedSubject] = [:]
+    private var ruleCache: [RuleKey: ActivityTag?] = [:]
+
+    init(config: TimeAuditConfig, legacyRules: ProjectCategoryRules = .empty) {
+        let tagsByID = Dictionary(config.tags.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        // Pre-sort rules by score descending (tie-broken by original order) so the first match wins.
+        var rules: [CompiledRule] = []
+        rules.reserveCapacity(config.rules.count)
+        for (idx, rule) in config.rules.enumerated() {
+            let pat = rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pat.isEmpty else { continue }
+            let patLower = pat.lowercased()
+            let filterTrimmed = rule.bundleFilter?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let filterLower = (filterTrimmed?.isEmpty == false) ? filterTrimmed!.lowercased() : nil
+            let regex: NSRegularExpression? = rule.matchType == .windowRegex
+                ? (try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]))
+                : nil
+            let score = rule.priority * 1000 + min(pat.count, 500)
+            rules.append(CompiledRule(
+                matchType: rule.matchType,
+                tag: tagsByID[rule.tagID],
+                score: score,
+                order: idx,
+                patternLower: patLower,
+                patternUTF8: Array(patLower.utf8),
+                bundleFilterLower: filterLower,
+                bundleFilterUTF8: filterLower.map { Array($0.utf8) },
+                regex: regex
+            ))
         }
-        var byProject: [String: ProjectAcc] = [:]
+        rules.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.order < rhs.order
+        }
+        self.compiledRules = rules
 
-        for sample in samples {
-            let dur = sample.clampedDuration(in: interval)
-            guard dur > 0 else { continue }
-            totalSeconds += dur
-
-            let subject = ActivitySubjectExtractor.extract(
-                bundleID: sample.bundleID,
-                appName: sample.appName,
-                window: sample.window
-            )
-            let matchedTag = config.classify(sample: sample, legacyRules: legacyRules)
-
-            if let tag = matchedTag {
-                classifiedSeconds += dur
-                var entry = byTag[tag.id] ?? (tag, 0)
-                entry.seconds += dur
-                byTag[tag.id] = entry
-            } else {
-                unclassifiedSeconds += dur
-                if subject.isBlackBox {
-                    blackBoxSeconds += dur
-                }
-            }
-
-            let projKey = "\(subject.key)|\(matchedTag?.id ?? "")"
-            if var existing = byProject[projKey] {
-                existing.seconds += dur
-                byProject[projKey] = existing
-            } else {
-                byProject[projKey] = ProjectAcc(
-                    key: subject.key,
-                    displayName: subject.displayName,
-                    appName: sample.appName,
-                    bundleID: sample.bundleID,
-                    tagID: matchedTag?.id,
-                    tagName: matchedTag?.name,
-                    seconds: dur,
-                    isBlackBox: subject.isBlackBox
+        let sortedOverrides = config.overrides
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .map { ov in
+                CompiledOverride(
+                    start: ov.start,
+                    end: ov.end,
+                    bundleIDLower: ov.bundleID.lowercased(),
+                    tag: tagsByID[ov.tagID]
                 )
             }
+        self.compiledOverrides = sortedOverrides
+        self.hasOverrides = !sortedOverrides.isEmpty
+        self.overrideMinStart = sortedOverrides.map(\.start).min() ?? .distantFuture
+        self.overrideMaxEnd = sortedOverrides.map(\.end).max() ?? .distantPast
+
+        func compileKeywords(_ raw: [String]) -> [CompiledKeyword] {
+            raw.compactMap { item -> CompiledKeyword? in
+                let clean = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !clean.isEmpty else { return nil }
+                return CompiledKeyword(utf8: Array(clean.utf8), length: clean.count)
+            }
+            .sorted { $0.length > $1.length }
+        }
+        self.workKeywords = compileKeywords(legacyRules.workKeywords)
+        self.personalKeywords = compileKeywords(legacyRules.personalKeywords)
+        self.hasLegacyRules = !self.workKeywords.isEmpty || !self.personalKeywords.isEmpty
+        self.legacyWorkTag = config.tags.first { $0.category == .work }
+        self.legacyPersonalTag = config.tags.first { $0.id == "side-product" } ?? config.tags.first { $0.category == .personal }
+    }
+
+    func subject(for sample: ActivitySample) -> ExtractedSubject {
+        let key = SubjectKey(bundleID: sample.bundleID, appName: sample.appName, window: sample.window)
+        if let cached = subjectCache[key] {
+            return cached
+        }
+        let extracted = ActivitySubjectExtractor.extract(
+            bundleID: sample.bundleID,
+            appName: sample.appName,
+            window: sample.window
+        )
+        subjectCache[key] = extracted
+        return extracted
+    }
+
+    func classify(sample: ActivitySample, subject: ExtractedSubject? = nil) -> ActivityTag? {
+        // 1. Explicit time-block overrides (fast range guard skips O(overrides) when empty or non-overlapping)
+        if hasOverrides && sample.start < overrideMaxEnd && sample.end > overrideMinStart {
+            let bundleLower = sample.bundleID.lowercased()
+            for ov in compiledOverrides {
+                guard ov.start < sample.end && ov.end > sample.start else { continue }
+                if !ov.bundleIDLower.isEmpty && bundleLower != ov.bundleIDLower { continue }
+                // First match in updatedAt-descending order matches original TimeAuditConfig.classify semantics.
+                if let tag = ov.tag { return tag }
+                break
+            }
         }
 
+        // 2. Memoized deterministic rules + legacy fallback
+        let key = RuleKey(
+            bundleID: sample.bundleID,
+            appName: sample.appName,
+            window: sample.window,
+            contextHint: sample.contextHint
+        )
+        if let cached = ruleCache[key] {
+            return cached
+        }
+
+        let resolved = classifyByRulesAndLegacy(sample: sample, preExtractedSubject: subject)
+        ruleCache[key] = resolved
+        return resolved
+    }
+
+    private func classifyByRulesAndLegacy(sample: ActivitySample, preExtractedSubject: ExtractedSubject?) -> ActivityTag? {
+        var bundleLower = sample.bundleID.lowercased()
+        var appLower = sample.appName.lowercased()
+        var windowLower = sample.window.lowercased()
+        var contextLower = sample.contextHint?.lowercased() ?? ""
+        var cachedSubjectLower: String?
+
+        if !compiledRules.isEmpty {
+            let matchedTag: ActivityTag?? = bundleLower.withUTF8 { bundleBuf in
+                appLower.withUTF8 { appBuf in
+                    windowLower.withUTF8 { windowBuf in
+                        contextLower.withUTF8 { contextBuf in
+                            for rule in compiledRules {
+                                if let filterUTF8 = rule.bundleFilterUTF8 {
+                                    guard FastStringMatch.utf8Contains(bundleBuf, needle: filterUTF8) else { continue }
+                                }
+                                let matched: Bool
+                                switch rule.matchType {
+                                case .windowContains:
+                                    matched = (!windowBuf.isEmpty && FastStringMatch.utf8Contains(windowBuf, needle: rule.patternUTF8))
+                                        || (rule.bundleFilterLower == nil && !appBuf.isEmpty && FastStringMatch.utf8Contains(appBuf, needle: rule.patternUTF8))
+                                        || (!contextBuf.isEmpty && FastStringMatch.utf8Contains(contextBuf, needle: rule.patternUTF8))
+                                case .bundleEquals:
+                                    matched = FastStringMatch.utf8Equals(bundleBuf, needle: rule.patternUTF8)
+                                case .appContains:
+                                    matched = !appBuf.isEmpty && FastStringMatch.utf8Contains(appBuf, needle: rule.patternUTF8)
+                                case .windowRegex:
+                                    let haystack = sample.window.isEmpty ? (sample.contextHint ?? "") : sample.window
+                                    if haystack.isEmpty {
+                                        matched = false
+                                    } else if let regex = rule.regex {
+                                        let range = NSRange(haystack.startIndex..<haystack.endIndex, in: haystack)
+                                        matched = regex.firstMatch(in: haystack, range: range) != nil
+                                    } else {
+                                        matched = false
+                                    }
+                                case .projectContains:
+                                    let subjLower: String
+                                    if let existing = cachedSubjectLower {
+                                        subjLower = existing
+                                    } else {
+                                        let s = preExtractedSubject ?? self.subject(for: sample)
+                                        subjLower = s.displayName.lowercased()
+                                        cachedSubjectLower = subjLower
+                                    }
+                                    matched = FastStringMatch.utf8Contains(lowercasedHaystack: subjLower, lowercasedNeedleUTF8: rule.patternUTF8)
+                                        || (!windowBuf.isEmpty && FastStringMatch.utf8Contains(windowBuf, needle: rule.patternUTF8))
+                                        || (!appBuf.isEmpty && FastStringMatch.utf8Contains(appBuf, needle: rule.patternUTF8))
+                                        || (!contextBuf.isEmpty && FastStringMatch.utf8Contains(contextBuf, needle: rule.patternUTF8))
+                                }
+                                if matched {
+                                    // Rules are sorted by score desc, original order asc; first match is always best.
+                                    return .some(rule.tag)
+                                }
+                            }
+                            return nil
+                        }
+                    }
+                }
+            }
+            if let hit = matchedTag, let tag = hit {
+                return tag
+            }
+        }
+
+        // 3. Fallback to pre-compiled legacy Work / Personal keyword lists
+        if hasLegacyRules {
+            let cat = classifyLegacy(windowLower: &windowLower, appLower: &appLower)
+            if cat == .work { return legacyWorkTag }
+            if cat == .personal { return legacyPersonalTag }
+        }
+        return nil
+    }
+
+    private func classifyLegacy(windowLower: inout String, appLower: inout String) -> ReportContent.Category {
+        @inline(__always)
+        func longestMatch(in keywords: [CompiledKeyword], text: UnsafeBufferPointer<UInt8>) -> Int {
+            guard !text.isEmpty else { return 0 }
+            // Keywords are pre-sorted by length descending, so the first hit is the longest match.
+            for kw in keywords {
+                if FastStringMatch.utf8Contains(text, needle: kw.utf8) {
+                    return kw.length
+                }
+            }
+            return 0
+        }
+
+        let projectResult: ReportContent.Category? = windowLower.withUTF8 { buf in
+            let work = longestMatch(in: workKeywords, text: buf)
+            let personal = longestMatch(in: personalKeywords, text: buf)
+            if work > personal { return .work }
+            if personal > work { return .personal }
+            if work > 0 && personal > 0 { return .other }
+            return nil
+        }
+        if let projectResult { return projectResult }
+
+        return appLower.withUTF8 { buf in
+            let work = longestMatch(in: workKeywords, text: buf)
+            let personal = longestMatch(in: personalKeywords, text: buf)
+            if work > personal { return .work }
+            if personal > work { return .personal }
+            return .other
+        }
+    }
+}
+
+private struct BreakdownAccumulator {
+    let interval: DateInterval
+    var totalSeconds: TimeInterval = 0
+    var classifiedSeconds: TimeInterval = 0
+    var unclassifiedSeconds: TimeInterval = 0
+    var blackBoxSeconds: TimeInterval = 0
+    var byTag: [String: (tag: ActivityTag, seconds: TimeInterval)] = [:]
+
+    struct ProjectAcc {
+        let key: String
+        var displayName: String
+        var appName: String
+        var bundleID: String
+        var tagID: String?
+        var tagName: String?
+        var seconds: TimeInterval
+        var isBlackBox: Bool
+    }
+    var byProject: [String: ProjectAcc] = [:]
+
+    mutating func add(sample: ActivitySample, subject: ExtractedSubject, matchedTag: ActivityTag?) {
+        let dur = sample.clampedDuration(in: interval)
+        guard dur > 0 else { return }
+        totalSeconds += dur
+
+        if let tag = matchedTag {
+            classifiedSeconds += dur
+            var entry = byTag[tag.id] ?? (tag, 0)
+            entry.seconds += dur
+            byTag[tag.id] = entry
+        } else {
+            unclassifiedSeconds += dur
+            if subject.isBlackBox {
+                blackBoxSeconds += dur
+            }
+        }
+
+        let projKey = "\(subject.key)|\(matchedTag?.id ?? "")"
+        if var existing = byProject[projKey] {
+            existing.seconds += dur
+            byProject[projKey] = existing
+        } else {
+            byProject[projKey] = ProjectAcc(
+                key: subject.key,
+                displayName: subject.displayName,
+                appName: sample.appName,
+                bundleID: sample.bundleID,
+                tagID: matchedTag?.id,
+                tagName: matchedTag?.name,
+                seconds: dur,
+                isBlackBox: subject.isBlackBox
+            )
+        }
+    }
+
+    func build() -> TimeBreakdown {
+        guard totalSeconds > 0 else { return .empty }
         var tagSlices = byTag.values
             .filter { $0.seconds >= 15 }
-            .sorted { $0.seconds > $1.seconds }
+            .sorted {
+                if $0.seconds != $1.seconds { return $0.seconds > $1.seconds }
+                return $0.tag.id < $1.tag.id
+            }
             .map {
                 ReportContent.TagSlice(
                     tagID: $0.tag.id,
@@ -989,7 +1258,10 @@ enum TimeBreakdownEngine {
 
         let projectSlices = byProject.values
             .filter { $0.seconds >= 60 }
-            .sorted { $0.seconds > $1.seconds }
+            .sorted {
+                if $0.seconds != $1.seconds { return $0.seconds > $1.seconds }
+                return $0.key < $1.key
+            }
             .prefix(20)
             .map {
                 ReportContent.ProjectSlice(
@@ -1012,6 +1284,256 @@ enum TimeBreakdownEngine {
             tagSlices: tagSlices,
             projectSlices: Array(projectSlices)
         )
+    }
+}
+
+private struct ClarificationAccumulator {
+    let interval: DateInterval
+    let blackBoxCutoff: Date
+
+    struct SubjectBucket {
+        let subject: ExtractedSubject
+        var seconds: TimeInterval = 0
+        var count: Int = 0
+        var bundleID: String
+        var appName: String
+        var sampleWindow: String
+        var lastSeen: Date
+    }
+
+    var unclassifiedBuckets: [String: SubjectBucket] = [:]
+    var blackBoxSamples: [ActivitySample] = []
+
+    init(interval: DateInterval, blackBoxLookback: TimeInterval) {
+        self.interval = interval
+        self.blackBoxCutoff = interval.end.addingTimeInterval(-blackBoxLookback)
+    }
+
+    mutating func addUnclassified(sample: ActivitySample, subject: ExtractedSubject, duration: TimeInterval) {
+        if subject.isBlackBox {
+            if sample.end >= blackBoxCutoff {
+                blackBoxSamples.append(sample)
+            }
+            return
+        }
+        if var bucket = unclassifiedBuckets[subject.key] {
+            bucket.seconds += duration
+            bucket.count += 1
+            if sample.end > bucket.lastSeen {
+                bucket.lastSeen = sample.end
+                if !sample.window.isEmpty { bucket.sampleWindow = sample.window }
+            }
+            unclassifiedBuckets[subject.key] = bucket
+        } else {
+            unclassifiedBuckets[subject.key] = SubjectBucket(
+                subject: subject,
+                seconds: duration,
+                count: 1,
+                bundleID: sample.bundleID,
+                appName: sample.appName,
+                sampleWindow: sample.window,
+                lastSeen: sample.end
+            )
+        }
+    }
+
+    func build(
+        config: TimeAuditConfig,
+        minProjectSeconds: TimeInterval,
+        minBlackBoxSeconds: TimeInterval,
+        maxItems: Int
+    ) -> [ClarificationItem] {
+        var items: [ClarificationItem] = []
+
+        for bucket in unclassifiedBuckets.values where bucket.seconds >= minProjectSeconds {
+            let key = "rule:\(bucket.subject.key)"
+            if config.dismissedKeys[key] != nil { continue }
+            let durText = Self.compactDuration(bucket.seconds)
+            items.append(ClarificationItem(
+                id: key,
+                kind: .unclassifiedProject,
+                title: bucket.subject.displayName,
+                subtitle: "\(bucket.appName) · \(durText) across \(bucket.count) sessions",
+                question: "How should \"\(bucket.subject.displayName)\" be tagged? Confirm once to auto-classify future & past sessions.",
+                totalSeconds: bucket.seconds,
+                sessionCount: bucket.count,
+                sampleWindow: bucket.sampleWindow,
+                bundleID: bucket.bundleID,
+                appName: bucket.appName,
+                suggestedPattern: bucket.subject.suggestedPattern,
+                suggestedMatchType: bucket.subject.suggestedMatchType,
+                suggestedBundleFilter: bucket.subject.suggestedBundleFilter,
+                suggestedTagID: nil,
+                blockStart: nil,
+                blockEnd: nil
+            ))
+        }
+
+        let sortedBB = blackBoxSamples.sorted { $0.start < $1.start }
+        struct BBCluster {
+            var bundleID: String
+            var appName: String
+            var start: Date
+            var end: Date
+            var activeSeconds: TimeInterval
+            var count: Int
+        }
+        var clusters: [BBCluster] = []
+        for s in sortedBB {
+            let dur = s.clampedDuration(in: interval)
+            if var last = clusters.last,
+               last.bundleID.caseInsensitiveCompare(s.bundleID) == .orderedSame,
+               s.start.timeIntervalSince(last.end) <= 300 {
+                last.end = max(last.end, s.end)
+                last.activeSeconds += dur
+                last.count += 1
+                clusters[clusters.count - 1] = last
+            } else {
+                clusters.append(BBCluster(
+                    bundleID: s.bundleID,
+                    appName: s.appName,
+                    start: s.start,
+                    end: s.end,
+                    activeSeconds: dur,
+                    count: 1
+                ))
+            }
+        }
+
+        for cluster in clusters where cluster.activeSeconds >= minBlackBoxSeconds {
+            let hourBucket = Int(cluster.start.timeIntervalSince1970 / 1800)
+            let key = "bb:\(cluster.bundleID.lowercased()):\(hourBucket)"
+            if config.dismissedKeys[key] != nil { continue }
+            let span = "\(cluster.start.formatted(date: .abbreviated, time: .shortened))–\(cluster.end.formatted(date: .omitted, time: .shortened))"
+            let durText = Self.compactDuration(cluster.activeSeconds)
+            items.append(ClarificationItem(
+                id: key,
+                kind: .blackBoxSession,
+                title: "\(cluster.appName) · \(durText)",
+                subtitle: span,
+                question: "\(cluster.appName) doesn't expose conversation titles. Tag this \(durText) block or skip it?",
+                totalSeconds: cluster.activeSeconds,
+                sessionCount: cluster.count,
+                sampleWindow: cluster.appName,
+                bundleID: cluster.bundleID,
+                appName: cluster.appName,
+                suggestedPattern: "",
+                suggestedMatchType: .bundleEquals,
+                suggestedBundleFilter: nil,
+                suggestedTagID: nil,
+                blockStart: cluster.start,
+                blockEnd: cluster.end
+            ))
+        }
+
+        return items
+            .sorted {
+                if $0.totalSeconds != $1.totalSeconds { return $0.totalSeconds > $1.totalSeconds }
+                return $0.id < $1.id
+            }
+            .prefix(maxItems)
+            .map { $0 }
+    }
+
+    private static func compactDuration(_ seconds: TimeInterval) -> String {
+        let mins = Int((seconds / 60).rounded())
+        if mins >= 60 {
+            let h = mins / 60
+            let m = mins % 60
+            return m > 0 ? "\(h)h \(m)m" : "\(h)h"
+        }
+        return "\(max(1, mins))m"
+    }
+}
+
+struct TimeAuditSnapshot: Equatable, Sendable {
+    let selectedDay: TimeBreakdown
+    let recent7d: TimeBreakdown
+    let recent14d: TimeBreakdown
+    let clarifications: [ClarificationItem]
+}
+
+enum TimeAuditAnalyzer {
+    /// Computes selected-day, 7-day, 14-day breakdowns and pending clarifications in a SINGLE pass
+    /// with a shared compiled matcher and cooperative cancellation checkpoints.
+    static func analyze(
+        samples14d: [ActivitySample],
+        externalDaySamples: [ActivitySample]?,
+        dayInterval: DateInterval,
+        interval7d: DateInterval,
+        interval14d: DateInterval,
+        config: TimeAuditConfig,
+        legacyRules: ProjectCategoryRules = .empty
+    ) -> TimeAuditSnapshot? {
+        let matcher = TimeAuditMatcher(config: config, legacyRules: legacyRules)
+        let dayInside14d = externalDaySamples == nil
+        var accDay = BreakdownAccumulator(interval: dayInterval)
+        var acc7d = BreakdownAccumulator(interval: interval7d)
+        var acc14d = BreakdownAccumulator(interval: interval14d)
+        var accClar = ClarificationAccumulator(interval: interval14d, blackBoxLookback: 7 * 86_400)
+
+        for (idx, sample) in samples14d.enumerated() {
+            if idx & 0xFF == 0 && Task.isCancelled { return nil }
+            let dur14 = sample.clampedDuration(in: interval14d)
+            guard dur14 > 0 else { continue }
+
+            let subject = matcher.subject(for: sample)
+            let matchedTag = matcher.classify(sample: sample, subject: subject)
+
+            acc14d.add(sample: sample, subject: subject, matchedTag: matchedTag)
+            if sample.start < interval7d.end && sample.end > interval7d.start {
+                acc7d.add(sample: sample, subject: subject, matchedTag: matchedTag)
+            }
+            if dayInside14d && sample.start < dayInterval.end && sample.end > dayInterval.start {
+                accDay.add(sample: sample, subject: subject, matchedTag: matchedTag)
+            }
+            if matchedTag == nil {
+                accClar.addUnclassified(sample: sample, subject: subject, duration: dur14)
+            }
+        }
+
+        if let externalDaySamples {
+            for (idx, sample) in externalDaySamples.enumerated() {
+                if idx & 0xFF == 0 && Task.isCancelled { return nil }
+                guard sample.clampedDuration(in: dayInterval) > 0 else { continue }
+                let subject = matcher.subject(for: sample)
+                let matchedTag = matcher.classify(sample: sample, subject: subject)
+                accDay.add(sample: sample, subject: subject, matchedTag: matchedTag)
+            }
+        }
+
+        if Task.isCancelled { return nil }
+        return TimeAuditSnapshot(
+            selectedDay: accDay.build(),
+            recent7d: acc7d.build(),
+            recent14d: acc14d.build(),
+            clarifications: accClar.build(
+                config: config,
+                minProjectSeconds: 15 * 60,
+                minBlackBoxSeconds: 20 * 60,
+                maxItems: 12
+            )
+        )
+    }
+}
+
+enum TimeBreakdownEngine {
+    static func compute(
+        samples: [ActivitySample],
+        in interval: DateInterval,
+        config: TimeAuditConfig,
+        legacyRules: ProjectCategoryRules = .empty
+    ) -> TimeBreakdown {
+        guard !samples.isEmpty else { return .empty }
+        let matcher = TimeAuditMatcher(config: config, legacyRules: legacyRules)
+        var acc = BreakdownAccumulator(interval: interval)
+        for sample in samples {
+            guard sample.clampedDuration(in: interval) > 0 else { continue }
+            let subject = matcher.subject(for: sample)
+            let matchedTag = matcher.classify(sample: sample, subject: subject)
+            acc.add(sample: sample, subject: subject, matchedTag: matchedTag)
+        }
+        return acc.build()
     }
 }
 
@@ -1056,160 +1578,21 @@ enum ClarificationDetector {
         maxItems: Int = 12
     ) -> [ClarificationItem] {
         guard !samples.isEmpty else { return [] }
-
-        struct SubjectBucket {
-            let subject: ExtractedSubject
-            var seconds: TimeInterval = 0
-            var count: Int = 0
-            var bundleID: String
-            var appName: String
-            var sampleWindow: String
-            var lastSeen: Date
-        }
-
-        var unclassifiedBuckets: [String: SubjectBucket] = [:]
-        var blackBoxSamples: [ActivitySample] = []
-        let blackBoxCutoff = interval.end.addingTimeInterval(-blackBoxLookback)
-
+        let matcher = TimeAuditMatcher(config: config, legacyRules: legacyRules)
+        var acc = ClarificationAccumulator(interval: interval, blackBoxLookback: blackBoxLookback)
         for sample in samples {
             let dur = sample.clampedDuration(in: interval)
             guard dur > 0 else { continue }
-            // Already classified? Skip!
-            if config.classify(sample: sample, legacyRules: legacyRules) != nil { continue }
-
-            let subject = ActivitySubjectExtractor.extract(
-                bundleID: sample.bundleID,
-                appName: sample.appName,
-                window: sample.window
-            )
-
-            if subject.isBlackBox {
-                if sample.end >= blackBoxCutoff {
-                    blackBoxSamples.append(sample)
-                }
-                continue
-            }
-
-            if var bucket = unclassifiedBuckets[subject.key] {
-                bucket.seconds += dur
-                bucket.count += 1
-                if sample.end > bucket.lastSeen {
-                    bucket.lastSeen = sample.end
-                    if !sample.window.isEmpty { bucket.sampleWindow = sample.window }
-                }
-                unclassifiedBuckets[subject.key] = bucket
-            } else {
-                unclassifiedBuckets[subject.key] = SubjectBucket(
-                    subject: subject,
-                    seconds: dur,
-                    count: 1,
-                    bundleID: sample.bundleID,
-                    appName: sample.appName,
-                    sampleWindow: sample.window,
-                    lastSeen: sample.end
-                )
-            }
+            let subject = matcher.subject(for: sample)
+            if matcher.classify(sample: sample, subject: subject) != nil { continue }
+            acc.addUnclassified(sample: sample, subject: subject, duration: dur)
         }
-
-        var items: [ClarificationItem] = []
-
-        // 1. Unclassified frequent projects / domains / apps
-        for bucket in unclassifiedBuckets.values where bucket.seconds >= minProjectSeconds {
-            let key = "rule:\(bucket.subject.key)"
-            if config.dismissedKeys[key] != nil { continue }
-            let durText = compactDuration(bucket.seconds)
-            items.append(ClarificationItem(
-                id: key,
-                kind: .unclassifiedProject,
-                title: bucket.subject.displayName,
-                subtitle: "\(bucket.appName) · \(durText) across \(bucket.count) sessions",
-                question: "How should \"\(bucket.subject.displayName)\" be tagged? Confirm once to auto-classify future & past sessions.",
-                totalSeconds: bucket.seconds,
-                sessionCount: bucket.count,
-                sampleWindow: bucket.sampleWindow,
-                bundleID: bucket.bundleID,
-                appName: bucket.appName,
-                suggestedPattern: bucket.subject.suggestedPattern,
-                suggestedMatchType: bucket.subject.suggestedMatchType,
-                suggestedBundleFilter: bucket.subject.suggestedBundleFilter,
-                suggestedTagID: nil,
-                blockStart: nil,
-                blockEnd: nil
-            ))
-        }
-
-        // 2. Contiguous long black-box blocks (merge same-bundle sessions within 5 min gap)
-        let sortedBB = blackBoxSamples.sorted { $0.start < $1.start }
-        struct BBCluster {
-            var bundleID: String
-            var appName: String
-            var start: Date
-            var end: Date
-            var activeSeconds: TimeInterval
-            var count: Int
-        }
-        var clusters: [BBCluster] = []
-        for s in sortedBB {
-            let dur = s.clampedDuration(in: interval)
-            if var last = clusters.last,
-               last.bundleID.caseInsensitiveCompare(s.bundleID) == .orderedSame,
-               s.start.timeIntervalSince(last.end) <= 300 {
-                last.end = max(last.end, s.end)
-                last.activeSeconds += dur
-                last.count += 1
-                clusters[clusters.count - 1] = last
-            } else {
-                clusters.append(BBCluster(
-                    bundleID: s.bundleID,
-                    appName: s.appName,
-                    start: s.start,
-                    end: s.end,
-                    activeSeconds: dur,
-                    count: 1
-                ))
-            }
-        }
-
-        for cluster in clusters where cluster.activeSeconds >= minBlackBoxSeconds {
-            let hourBucket = Int(cluster.start.timeIntervalSince1970 / 1800)
-            let key = "bb:\(cluster.bundleID.lowercased()):\(hourBucket)"
-            if config.dismissedKeys[key] != nil { continue }
-            let span = "\(cluster.start.formatted(date: .abbreviated, time: .shortened))–\(cluster.end.formatted(date: .omitted, time: .shortened))"
-            let durText = compactDuration(cluster.activeSeconds)
-            items.append(ClarificationItem(
-                id: key,
-                kind: .blackBoxSession,
-                title: "\(cluster.appName) · \(durText)",
-                subtitle: span,
-                question: "\(cluster.appName) doesn't expose conversation titles. Tag this \(durText) block or skip it?",
-                totalSeconds: cluster.activeSeconds,
-                sessionCount: cluster.count,
-                sampleWindow: cluster.appName,
-                bundleID: cluster.bundleID,
-                appName: cluster.appName,
-                suggestedPattern: "",
-                suggestedMatchType: .bundleEquals,
-                suggestedBundleFilter: nil,
-                suggestedTagID: nil,
-                blockStart: cluster.start,
-                blockEnd: cluster.end
-            ))
-        }
-
-        return items
-            .sorted { $0.totalSeconds > $1.totalSeconds }
-            .prefix(maxItems)
-            .map { $0 }
-    }
-
-    private static func compactDuration(_ seconds: TimeInterval) -> String {
-        let mins = Int((seconds / 60).rounded())
-        if mins >= 60 {
-            let h = mins / 60
-            let m = mins % 60
-            return m > 0 ? "\(h)h \(m)m" : "\(h)h"
-        }
-        return "\(max(1, mins))m"
+        return acc.build(
+            config: config,
+            minProjectSeconds: minProjectSeconds,
+            minBlackBoxSeconds: minBlackBoxSeconds,
+            maxItems: maxItems
+        )
     }
 }
 

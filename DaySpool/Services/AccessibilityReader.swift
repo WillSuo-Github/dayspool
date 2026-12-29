@@ -11,47 +11,69 @@ struct FocusSnapshot {
     let element: AXUIElement?
     let role: String?
     let subrole: String?
-    var fieldHint: String? = nil
-    var browserURL: String? = nil
+    let fieldHint: String?
+    let browserURL: String?
+    let isProtected: Bool
+    let isAddressBar: Bool
+
+    private static let addressBarNeedles: [[UInt8]] = [
+        "address and search", "web_browser_address", "smart search field",
+        "omnibox", "location", "地址和搜索", "地址栏"
+    ].map { Array($0.utf8) }
+
+    private static let sensitiveHintNeedles: [[UInt8]] = [
+        "password", "passcode", "passwd", "one-time", "otp", "2fa", "mfa",
+        "cvv", "cvc", "security code", "pin code", "secret key", "api key",
+        "密码", "口令", "验证码", "安全码"
+    ].map { Array($0.utf8) }
+
+    private static let secureNeedle: [UInt8] = Array("secure".utf8)
+
+    init(
+        window: FocusedWindow?,
+        element: AXUIElement?,
+        role: String?,
+        subrole: String?,
+        fieldHint: String? = nil,
+        browserURL: String? = nil
+    ) {
+        self.window = window
+        self.element = element
+        self.role = role
+        self.subrole = subrole
+        self.fieldHint = fieldHint
+        self.browserURL = browserURL
+
+        var protected = false
+        if let window, ContentPolicy.isPrivateTitle(window.title) {
+            protected = true
+        } else if subrole == (kAXSecureTextFieldSubrole as String)
+            || (role.map { FastStringMatch.utf8Contains(lowercasedHaystack: $0.lowercased(), lowercasedNeedleUTF8: Self.secureNeedle) } ?? false)
+            || (subrole.map { FastStringMatch.utf8Contains(lowercasedHaystack: $0.lowercased(), lowercasedNeedleUTF8: Self.secureNeedle) } ?? false) {
+            protected = true
+        } else if let fieldHint, !fieldHint.isEmpty, Self.isSensitiveHint(fieldHint) {
+            protected = true
+        }
+        self.isProtected = protected
+
+        if role == (kAXTextFieldRole as String), let fieldHint, !fieldHint.isEmpty {
+            self.isAddressBar = FastStringMatch.containsAnyCaseInsensitive(fieldHint, lowercasedNeedlesUTF8: Self.addressBarNeedles)
+        } else {
+            self.isAddressBar = false
+        }
+    }
 
     var canReadText: Bool {
         guard window != nil, !isProtected, let role else { return false }
         return role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String)
     }
 
-    var isAddressBar: Bool {
-        guard role == (kAXTextFieldRole as String), let hint = fieldHint?.lowercased() else { return false }
-        let markers = [
-            "address and search", "web_browser_address", "smart search field",
-            "omnibox", "location", "地址和搜索", "地址栏"
-        ]
-        return markers.contains { hint.contains($0) }
-    }
-
     var canCaptureWindow: Bool {
         window != nil && !isProtected
     }
 
-    var isProtected: Bool {
-        if let window, ContentPolicy.isPrivateTitle(window.title) { return true }
-        if subrole == (kAXSecureTextFieldSubrole as String) ||
-            role?.localizedCaseInsensitiveContains("secure") == true ||
-            subrole?.localizedCaseInsensitiveContains("secure") == true {
-            return true
-        }
-        if let fieldHint, !fieldHint.isEmpty, Self.isSensitiveHint(fieldHint) {
-            return true
-        }
-        return false
-    }
-
     static func isSensitiveHint(_ hint: String) -> Bool {
-        let markers = [
-            "password", "passcode", "passwd", "one-time", "otp", "2fa", "mfa",
-            "cvv", "cvc", "security code", "pin code", "secret key", "api key",
-            "密码", "口令", "验证码", "安全码"
-        ]
-        return markers.contains { hint.localizedCaseInsensitiveContains($0) }
+        FastStringMatch.containsAnyCaseInsensitive(hint, lowercasedNeedlesUTF8: sensitiveHintNeedles)
     }
 
     /// Filters out browser-internal or auto-populated URL strings in address bars (e.g. tab switch to
@@ -72,8 +94,27 @@ struct FocusSnapshot {
 }
 
 enum AccessibilityReader {
+    private struct RichTitleCacheKey: Hashable {
+        let pid: pid_t
+        let axTitle: String
+        let x: Int
+        let y: Int
+        let w: Int
+        let h: Int
+
+        init(pid: pid_t, axTitle: String, frame: CGRect) {
+            self.pid = pid
+            self.axTitle = axTitle
+            self.x = Int((frame.origin.x / 4).rounded())
+            self.y = Int((frame.origin.y / 4).rounded())
+            self.w = Int((frame.size.width / 4).rounded())
+            self.h = Int((frame.size.height / 4).rounded())
+        }
+    }
+
     private static let lock = NSLock()
     private static var lastAXEnableAttempt: [pid_t: Date] = [:]
+    private static var richTitleCache: [RichTitleCacheKey: (title: String?, checkedAt: Date)] = [:]
 
     private static let chromiumBrowserBundles: Set<String> = [
         "com.google.chrome", "com.google.chrome.canary", "org.chromium.chromium",
@@ -220,12 +261,12 @@ enum AccessibilityReader {
             return title.count > maxLength ? String(title.prefix(max(1, maxLength - 1))) + "…" : title
         }
         if title.isEmpty { return String(browserURL.prefix(maxLength)) }
-        if title.localizedCaseInsensitiveContains(browserURL) {
+        if FastStringMatch.containsCaseInsensitive(title, browserURL) {
             return title.count > maxLength ? String(title.prefix(max(1, maxLength - 1))) + "…" : title
         }
         if let host = browserURL.split(separator: "/").first,
            browserURL == String(host),
-           title.localizedCaseInsensitiveContains(String(host)) {
+           FastStringMatch.containsCaseInsensitive(title, String(host)) {
             return title.count > maxLength ? String(title.prefix(max(1, maxLength - 1))) + "…" : title
         }
         let suffix = " · \(browserURL)"
@@ -372,10 +413,20 @@ enum AccessibilityReader {
         return FocusSnapshot(window: frame, element: field, role: role, subrole: subrole, fieldHint: fieldHint, browserURL: browserURL)
     }
 
+    /// Lightweight browser URL query that avoids re-fetching window geometry, focused element,
+    /// and rich title heuristics when a browser tab title changes mid-interval.
+    static func browserURL(pid: pid_t, bundleID: String?, windowTitle: String) -> String? {
+        guard isBrowser(bundleID: bundleID), !ContentPolicy.isPrivateTitle(windowTitle) else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        guard let axWindow = element(app, kAXFocusedWindowAttribute) ?? element(app, kAXMainWindowAttribute),
+              let raw = readBrowserURL(from: axWindow) else { return nil }
+        return cleanBrowserURL(raw)
+    }
+
     /// Resolves a meaningful window title when `kAXTitleAttribute` is empty or just the bare app name.
-    /// Checks (1) `AXDocument` file path (Finder, Preview, Xcode), (2) CGWindow titled window,
-    /// (3) `AXWindows` standard titled window (e.g. ChatGPT main window behind floating popover),
-    /// and (4) top-bar AX heading / `AXWebArea` title (e.g. T3 Code New Thread/Automations, WeChat, ChatGPT).
+    /// Rate-limited per `(pid, axTitle, windowFrame)` for 3s so bare-title apps (WeChat, ChatGPT, etc.)
+    /// do not trigger `CGWindowListCopyWindowInfo` and 90-node AX tree walks every 0.5s tick.
     private static func resolveRichWindowTitle(
         app: AXUIElement,
         axWindow: AXUIElement?,
@@ -384,34 +435,52 @@ enum AccessibilityReader {
         appName: String?,
         bundleID: String?
     ) -> String? {
-        if let axWindow, let docLabel = readDocumentLabel(from: axWindow), !isBareTitle(docLabel, appName: appName) {
-            return docLabel
+        let rawAXTitle = axWindow.flatMap { value($0, kAXTitleAttribute) as? String } ?? ""
+        let cacheKey = RichTitleCacheKey(pid: pid, axTitle: rawAXTitle, frame: windowFrame)
+        let now = Date()
+        lock.lock()
+        if let cached = richTitleCache[cacheKey], now.timeIntervalSince(cached.checkedAt) < 3.0 {
+            lock.unlock()
+            return cached.title
         }
-        if let cg = topVisibleWindow(pid: pid, matchingFrame: windowFrame, appName: appName),
-           !isBareTitle(cg.title, appName: appName) {
-            return cg.title
-        }
-        if let axWindows = value(app, kAXWindowsAttribute) as? [AXUIElement] {
-            for candidate in axWindows.prefix(8) {
-                let t = (value(candidate, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !isBareTitle(t, appName: appName) {
-                    let subrole = value(candidate, kAXSubroleAttribute) as? String
-                    if subrole == (kAXStandardWindowSubrole as String) || subrole == nil {
-                        return t
+        lock.unlock()
+
+        let resolved: String? = {
+            if let axWindow, let docLabel = readDocumentLabel(from: axWindow), !isBareTitle(docLabel, appName: appName) {
+                return docLabel
+            }
+            if let cg = topVisibleWindow(pid: pid, matchingFrame: windowFrame, appName: appName),
+               !isBareTitle(cg.title, appName: appName) {
+                return cg.title
+            }
+            if let axWindows = value(app, kAXWindowsAttribute) as? [AXUIElement] {
+                for candidate in axWindows.prefix(8) {
+                    let t = (value(candidate, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !isBareTitle(t, appName: appName) {
+                        let subrole = value(candidate, kAXSubroleAttribute) as? String
+                        if subrole == (kAXStandardWindowSubrole as String) || subrole == nil {
+                            return t
+                        }
+                    }
+                    if let docLabel = readDocumentLabel(from: candidate), !isBareTitle(docLabel, appName: appName) {
+                        return docLabel
                     }
                 }
-                if let docLabel = readDocumentLabel(from: candidate), !isBareTitle(docLabel, appName: appName) {
-                    return docLabel
+            }
+            if let axWindow, !isBrowser(bundleID: bundleID) {
+                var visited = 0
+                if let header = walkForHeaderTitle(axWindow, windowFrame: windowFrame, appName: appName, depth: 0, visited: &visited) {
+                    return header
                 }
             }
-        }
-        if let axWindow, !isBrowser(bundleID: bundleID) {
-            var visited = 0
-            if let header = walkForHeaderTitle(axWindow, windowFrame: windowFrame, appName: appName, depth: 0, visited: &visited) {
-                return header
-            }
-        }
-        return nil
+            return nil
+        }()
+
+        lock.lock()
+        if richTitleCache.count > 128 { richTitleCache.removeAll(keepingCapacity: true) }
+        richTitleCache[cacheKey] = (resolved, now)
+        lock.unlock()
+        return resolved
     }
 
     static func readDocumentLabel(from window: AXUIElement) -> String? {
@@ -543,16 +612,16 @@ enum AccessibilityReader {
         }
 
         guard let children = value(el, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
-        // Prioritize toolbar and web area containers before tab buttons so huge tab strips don't starve URL lookup.
-        let prioritized = children.prefix(18).sorted { lhs, rhs in
-            let r1 = value(lhs, kAXRoleAttribute) as? String ?? ""
-            let r2 = value(rhs, kAXRoleAttribute) as? String ?? ""
-            let p1 = (r1 == "AXToolbar" || r1 == "AXWebArea" || r1 == "AXTextField") ? 0 : (r1 == "AXTabGroup" ? 2 : 1)
-            let p2 = (r2 == "AXToolbar" || r2 == "AXWebArea" || r2 == "AXTextField") ? 0 : (r2 == "AXTabGroup" ? 2 : 1)
-            return p1 < p2
-        }
-        for child in prioritized {
-            if let hit = walkForBrowserURL(child, depth: depth + 1, visited: &visited) {
+        // Prioritize toolbar and web area containers before tab buttons (fetch each child's role once).
+        let prioritized = children.prefix(18)
+            .map { child -> (element: AXUIElement, priority: Int) in
+                let r = value(child, kAXRoleAttribute) as? String ?? ""
+                let p = (r == "AXToolbar" || r == "AXWebArea" || r == "AXTextField") ? 0 : (r == "AXTabGroup" ? 2 : 1)
+                return (child, p)
+            }
+            .sorted { $0.priority < $1.priority }
+        for item in prioritized {
+            if let hit = walkForBrowserURL(item.element, depth: depth + 1, visited: &visited) {
                 return hit
             }
         }
@@ -624,9 +693,10 @@ enum AccessibilityReader {
     }
 }
 
-/// Event-driven Accessibility observer for `kAXValueChangedNotification` so rapid
-/// IME commits followed immediately by Enter/Send are captured within milliseconds
-/// instead of being missed between polling ticks.
+/// Event-driven Accessibility observer for focused text inputs (`kAXValueChangedNotification` /
+/// `kAXSelectedTextChangedNotification` on the focused element ONLY, never app-wide wildcards)
+/// plus app-level `kAXFocusedUIElementChangedNotification`, with leading+trailing coalescing so
+/// rapid UI bursts never saturate the Main Thread while first-keystroke latency stays at 0ms.
 @MainActor
 final class AXValueObserver {
     private var observer: AXObserver?
@@ -634,6 +704,12 @@ final class AXValueObserver {
     private var observedElement: AXUIElement?
     private let onValueChanged: () -> Void
     private let onFocusChanged: () -> Void
+    private var lastValueFireAt: TimeInterval = 0
+    private var pendingValueWork: DispatchWorkItem?
+    private var lastFocusFireAt: TimeInterval = 0
+    private var pendingFocusWork: DispatchWorkItem?
+    private static let valueCoalesceInterval: TimeInterval = 0.045
+    private static let focusCoalesceInterval: TimeInterval = 0.040
 
     init(onValueChanged: @escaping () -> Void, onFocusChanged: @escaping () -> Void = {}) {
         self.onValueChanged = onValueChanged
@@ -658,9 +734,9 @@ final class AXValueObserver {
             let notifName = notification as String
             MainActor.assumeIsolated {
                 if notifName == (kAXFocusedUIElementChangedNotification as String) {
-                    box.onFocusChanged()
+                    box.dispatchCoalescedFocus()
                 } else {
-                    box.onValueChanged()
+                    box.dispatchCoalescedValue()
                 }
             }
         }
@@ -668,12 +744,12 @@ final class AXValueObserver {
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         let appElement = AXUIElementCreateApplication(pid)
         _ = AXObserverAddNotification(observer, appElement, kAXFocusedUIElementChangedNotification as CFString, refcon)
-        let notifications = [kAXValueChangedNotification, kAXSelectedTextChangedNotification]
-        for name in notifications {
-            if let element {
-                _ = AXObserverAddNotification(observer, element, name as CFString, refcon)
-            }
-            _ = AXObserverAddNotification(observer, appElement, name as CFString, refcon)
+        // Subscribe to value/selection notifications ONLY on the focused text input itself.
+        // Registering them on `appElement` floods the main thread with unrelated scrollbar,
+        // progress bar, and streaming-response DOM mutations across the entire frontmost app.
+        if let element {
+            _ = AXObserverAddNotification(observer, element, kAXValueChangedNotification as CFString, refcon)
+            _ = AXObserverAddNotification(observer, element, kAXSelectedTextChangedNotification as CFString, refcon)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         self.observer = observer
@@ -681,20 +757,61 @@ final class AXValueObserver {
         self.observedElement = element
     }
 
+    private func dispatchCoalescedValue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastValueFireAt
+        if elapsed >= Self.valueCoalesceInterval {
+            pendingValueWork?.cancel()
+            pendingValueWork = nil
+            lastValueFireAt = now
+            onValueChanged()
+            return
+        }
+        guard pendingValueWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingValueWork = nil
+            self.lastValueFireAt = ProcessInfo.processInfo.systemUptime
+            self.onValueChanged()
+        }
+        pendingValueWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (Self.valueCoalesceInterval - elapsed), execute: work)
+    }
+
+    private func dispatchCoalescedFocus() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastFocusFireAt
+        if elapsed >= Self.focusCoalesceInterval {
+            pendingFocusWork?.cancel()
+            pendingFocusWork = nil
+            lastFocusFireAt = now
+            onFocusChanged()
+            return
+        }
+        guard pendingFocusWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingFocusWork = nil
+            self.lastFocusFireAt = ProcessInfo.processInfo.systemUptime
+            self.onFocusChanged()
+        }
+        pendingFocusWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (Self.focusCoalesceInterval - elapsed), execute: work)
+    }
+
     func stop() {
+        pendingValueWork?.cancel()
+        pendingValueWork = nil
+        pendingFocusWork?.cancel()
+        pendingFocusWork = nil
         if let observer {
-            let notifications = [kAXValueChangedNotification, kAXSelectedTextChangedNotification]
             if let element = observedElement {
-                for name in notifications {
-                    AXObserverRemoveNotification(observer, element, name as CFString)
-                }
+                AXObserverRemoveNotification(observer, element, kAXValueChangedNotification as CFString)
+                AXObserverRemoveNotification(observer, element, kAXSelectedTextChangedNotification as CFString)
             }
             if let pid = observedPID {
                 let appElement = AXUIElementCreateApplication(pid)
                 AXObserverRemoveNotification(observer, appElement, kAXFocusedUIElementChangedNotification as CFString)
-                for name in notifications {
-                    AXObserverRemoveNotification(observer, appElement, name as CFString)
-                }
             }
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }

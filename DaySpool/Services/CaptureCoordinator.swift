@@ -49,6 +49,8 @@ final class CaptureCoordinator {
     private var emptyWindowTicks = 0
     private var lastBrowserURLCheck = Date.distantPast
     private var cachedBrowserURL: (pid: pid_t, rawTitle: String, url: String?)?
+    private var cachedScreenLocked = false
+    private var lastFallbackFocusRefresh: TimeInterval = 0
     private var activeSyncExclusion: String = ""
     private lazy var valueObserver = AXValueObserver(
         onValueChanged: { [weak self] in
@@ -117,6 +119,7 @@ final class CaptureCoordinator {
         let distributed = DistributedNotificationCenter.default()
         listen(.init("com.apple.screenIsLocked"), at: distributed, reason: "lock", suspend: true)
         listen(.init("com.apple.screenIsUnlocked"), at: distributed, reason: "lock", suspend: false)
+        cachedScreenLocked = queryScreenLocked()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -130,6 +133,9 @@ final class CaptureCoordinator {
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    if reason == "lock" {
+                        self.cachedScreenLocked = suspend
+                    }
                     if suspend {
                         self.suspended.insert(reason)
                         self.setFileRecording(false)
@@ -144,7 +150,8 @@ final class CaptureCoordinator {
 
     private func tick() {
         guard options.active, suspended.isEmpty else { setFileRecording(false); return }
-        guard !screenLocked else { setFileRecording(false); endSession(); return }
+        cachedScreenLocked = queryScreenLocked()
+        guard !cachedScreenLocked else { setFileRecording(false); endSession(); return }
         setFileRecording(options.filesEnabled && fixtureWindow == nil)
         let now = Date()
         let foreground = fixtureWindow == nil ? NSWorkspace.shared.frontmostApplication :
@@ -181,11 +188,11 @@ final class CaptureCoordinator {
             } else if let cached = cachedBrowserURL, cached.pid == app.processIdentifier, cached.rawTitle == rawTitle {
                 activeBrowserURL = cached.url
             } else if AXIsProcessTrusted() {
-                // Window title changed within the 3s window: refresh URL immediately.
-                let refreshed = AccessibilityReader.focus(pid: app.processIdentifier, bundleID: id, appName: appName, includeBrowserURL: true)
+                // Window title changed within the 3s window: refresh URL without repeating full focus scan.
+                let refreshedURL = AccessibilityReader.browserURL(pid: app.processIdentifier, bundleID: id, windowTitle: rawTitle)
                 lastBrowserURLCheck = now
-                cachedBrowserURL = (app.processIdentifier, rawTitle, refreshed?.browserURL)
-                activeBrowserURL = refreshed?.browserURL
+                cachedBrowserURL = (app.processIdentifier, rawTitle, refreshedURL)
+                activeBrowserURL = refreshedURL
             } else {
                 activeBrowserURL = nil
             }
@@ -265,7 +272,7 @@ final class CaptureCoordinator {
 
     private func handleFiles(_ update: FileChangeMonitor.Update, generation: UUID) {
         guard generation == fileGeneration, options.active, options.filesEnabled,
-              suspended.isEmpty, !screenLocked else { return }
+              suspended.isEmpty, !cachedScreenLocked else { return }
         switch update {
         case .started: break
         case .unavailable:
@@ -282,14 +289,14 @@ final class CaptureCoordinator {
         }.min() ?? .infinity
     }
 
-    private var screenLocked: Bool {
+    private func queryScreenLocked() -> Bool {
         // A launch can occur after the lock notification was sent.
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
         return session["CGSSessionScreenIsLocked"] as? Bool == true
     }
 
     private func handleFocusElementChanged() {
-        guard options.active, options.textEnabled, suspended.isEmpty, !screenLocked,
+        guard options.active, options.textEnabled, suspended.isEmpty, !cachedScreenLocked,
               let pid = sessionPID, let session, AXIsProcessTrusted(),
               !AccessibilityReader.suppressesTextAreaEdits(bundleID: session.bundleID),
               let focus = AccessibilityReader.focus(pid: pid, bundleID: session.bundleID) else { return }
@@ -385,15 +392,19 @@ final class CaptureCoordinator {
     }
 
     private func sampleActiveFieldImmediately() {
-        guard options.active, options.textEnabled, suspended.isEmpty, !screenLocked else { return }
+        guard options.active, options.textEnabled, suspended.isEmpty, !cachedScreenLocked else { return }
         if let fieldFocus, fieldFocus.canReadText,
            let state = AccessibilityReader.readTextState(fieldFocus) {
             processTextObservation(committed: state.committed, raw: state.raw, isComposing: state.isComposing, now: Date())
             return
         }
-        // If Electron/web replaced the AXUIElement handle, refresh focus once.
-        guard let pid = sessionPID, AXIsProcessTrusted(),
-              let fresh = AccessibilityReader.focus(pid: pid, bundleID: session?.bundleID), fresh.canReadText,
+        // Only refresh focus as a fallback when an active text field handle went stale (e.g. Electron swap),
+        // rate-limited so transient AX failures never trigger rapid full focus tree walks.
+        guard fieldFocus != nil, let pid = sessionPID, AXIsProcessTrusted() else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard uptime - lastFallbackFocusRefresh >= 0.25 else { return }
+        lastFallbackFocusRefresh = uptime
+        guard let fresh = AccessibilityReader.focus(pid: pid, bundleID: session?.bundleID), fresh.canReadText,
               let element = fresh.element,
               let state = AccessibilityReader.readTextState(fresh) else { return }
         field = element
@@ -456,7 +467,7 @@ final class CaptureCoordinator {
 
     private func ensureFastTextSampling() {
         guard fastTextTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sampleActiveFieldImmediately() }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -575,7 +586,7 @@ final class CaptureCoordinator {
             do {
                 let snapshot = try await ScreenTextReader.read(pid: pid, target: target, previous: previous)
                 guard let self, !Task.isCancelled, self.ocrToken == token, self.session?.id == session.id,
-                      self.options.active, self.suspended.isEmpty, !self.screenLocked, CGPreflightScreenCaptureAccess(),
+                      self.options.active, self.suspended.isEmpty, !self.cachedScreenLocked, CGPreflightScreenCaptureAccess(),
                       self.fixtureWindow != nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                       let focus = AccessibilityReader.focus(pid: pid, bundleID: session.bundleID),
                       focus.canCaptureWindow, let current = focus.window,

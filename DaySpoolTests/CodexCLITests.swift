@@ -552,6 +552,98 @@ final class CodexCLITests: XCTestCase {
         XCTAssertEqual(breakdown.tagSlices.first?.seconds ?? 0, 42_000, accuracy: 0.1)
     }
 
+    func testSinglePassTimeAuditAnalyzerParityAndLargeScalePerformance() throws {
+        let now = Date(timeIntervalSince1970: 1_767_000_000)
+        let interval14d = DateInterval(start: now.addingTimeInterval(-14 * 86_400), end: now)
+        let interval7d = DateInterval(start: now.addingTimeInterval(-7 * 86_400), end: now)
+        let dayInterval = DateInterval(start: now.addingTimeInterval(-86_400), end: now)
+
+        var config = TimeAuditConfig.defaultConfig()
+        for idx in 0..<48 {
+            let tagID = idx % 2 == 0 ? "work" : "side-product"
+            config.upsertRule(ClassificationRule(
+                tagID: tagID,
+                matchType: .windowContains,
+                pattern: "project-\(idx)"
+            ))
+        }
+        config.upsertRule(ClassificationRule(tagID: "life", matchType: .bundleEquals, pattern: "com.apple.mail"))
+        config.upsertRule(ClassificationRule(tagID: "learning", matchType: .windowRegex, pattern: #"RFC-\d{4}"#))
+        config.upsertRule(ClassificationRule(tagID: "side-growth", matchType: .projectContains, pattern: "x.com"))
+        config.addOverride(TimeBlockOverride(
+            start: now.addingTimeInterval(-3600),
+            end: now.addingTimeInterval(-1800),
+            bundleID: "com.tencent.xinWeChat",
+            tagID: "life"
+        ))
+        let legacy = ProjectCategoryRules(workKeywords: ["legacy-corp"], personalKeywords: ["legacy-hobby"])
+
+        // 22,000 samples across ~220 distinct titles to mirror real 14-day multi-device databases.
+        var samples: [ActivitySample] = []
+        samples.reserveCapacity(22_000)
+        for i in 0..<22_000 {
+            let offset = Double(i) * (14.0 * 86_400.0 / 22_000.0)
+            let start = interval14d.start.addingTimeInterval(offset)
+            let end = start.addingTimeInterval(25)
+            let bucket = i % 220
+            let sample: ActivitySample
+            if bucket < 48 {
+                sample = ActivitySample(start: start, end: end, bundleID: "com.t3tools.t3code",
+                                        appName: "T3 Code", window: "project-\(bucket) / sprint work")
+            } else if bucket == 48 {
+                sample = ActivitySample(start: start, end: end, bundleID: "com.apple.Safari",
+                                        appName: "Safari", window: "Home / X · x.com/home")
+            } else if bucket == 49 {
+                sample = ActivitySample(start: start, end: end, bundleID: "com.apple.Safari",
+                                        appName: "Safari", window: "Reading RFC-9110 HTTP Semantics")
+            } else if bucket == 50 {
+                sample = ActivitySample(start: start, end: end, bundleID: "com.apple.dt.Xcode",
+                                        appName: "Xcode", window: "legacy-corp / backend")
+            } else if bucket == 51 {
+                sample = ActivitySample(start: start, end: end, bundleID: "com.tencent.xinWeChat",
+                                        appName: "WeChat", window: "Weixin")
+            } else {
+                sample = ActivitySample(start: start, end: end, bundleID: "com.t3tools.t3code",
+                                        appName: "T3 Code", window: "unclassified-\(bucket) / exploration")
+            }
+            samples.append(sample)
+        }
+
+        let startClock = ContinuousClock.now
+        let snapshot = try XCTUnwrap(TimeAuditAnalyzer.analyze(
+            samples14d: samples,
+            externalDaySamples: nil,
+            dayInterval: dayInterval,
+            interval7d: interval7d,
+            interval14d: interval14d,
+            config: config,
+            legacyRules: legacy
+        ))
+        let elapsed = startClock.duration(to: .now)
+        // Must complete rapidly even in Debug builds (previous uncompiled ICU matcher took >15s).
+        XCTAssertLessThan(elapsed, .seconds(2), "22k-sample single-pass audit took \(elapsed)")
+
+        // Verify exact parity with standalone TimeBreakdownEngine & ClarificationDetector on a representative subset.
+        let sampleSlice = Array(samples.suffix(1200))
+        let sliceDay = sampleSlice.filter { $0.start < dayInterval.end && $0.end > dayInterval.start }
+        let slice7d = sampleSlice.filter { $0.start < interval7d.end && $0.end > interval7d.start }
+        let combined = try XCTUnwrap(TimeAuditAnalyzer.analyze(
+            samples14d: sampleSlice,
+            externalDaySamples: nil,
+            dayInterval: dayInterval,
+            interval7d: interval7d,
+            interval14d: interval14d,
+            config: config,
+            legacyRules: legacy
+        ))
+        XCTAssertEqual(combined.selectedDay, TimeBreakdownEngine.compute(samples: sliceDay, in: dayInterval, config: config, legacyRules: legacy))
+        XCTAssertEqual(combined.recent7d, TimeBreakdownEngine.compute(samples: slice7d, in: interval7d, config: config, legacyRules: legacy))
+        XCTAssertEqual(combined.recent14d, TimeBreakdownEngine.compute(samples: sampleSlice, in: interval14d, config: config, legacyRules: legacy))
+        XCTAssertEqual(combined.clarifications, ClarificationDetector.detect(samples: sampleSlice, in: interval14d, config: config, legacyRules: legacy))
+        XCTAssertGreaterThan(snapshot.recent14d.classifiedSeconds, 0)
+        XCTAssertFalse(snapshot.clarifications.isEmpty)
+    }
+
     private func fixture(script: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,

@@ -92,7 +92,17 @@ final class DaySpoolModel {
                 selectedAppFilterName = nil
                 selectedHourFilter = nil
             }
-            scheduleJournalReload(debounce: false)
+            switch activeSection {
+            case .timeline, .files:
+                scheduleJournalReload(debounce: false)
+            case .overview:
+                if summaryDirty { scheduleDayAnalyticsReload(includeAudit: false) }
+                if auditDirty { refreshTimeAuditAnalytics(force: true) }
+            case .assistant:
+                if auditDirty { refreshTimeAuditAnalytics(force: true) }
+            case .reports:
+                break
+            }
         }
     }
     var selectedDate: Date = Calendar.current.startOfDay(for: Date()) {
@@ -103,8 +113,12 @@ final class DaySpoolModel {
                 return
             }
             selectedHourFilter = nil
-            scheduleDayAnalyticsReload()
-            scheduleJournalReload(debounce: false)
+            scheduleDayAnalyticsReload(includeAudit: true)
+            if activeSection == .timeline || activeSection == .files {
+                scheduleJournalReload(debounce: false)
+            } else {
+                journalDirty = true
+            }
         }
     }
     var showAllDates = false {
@@ -163,13 +177,25 @@ final class DaySpoolModel {
     @ObservationIgnored private var jobID: UUID?
     @ObservationIgnored private var journalTask: Task<Void, Never>?
     @ObservationIgnored private var summaryTask: Task<Void, Never>?
+    @ObservationIgnored private var todayOnlySummaryTask: Task<Void, Never>?
     @ObservationIgnored private var auditTask: Task<Void, Never>?
+    @ObservationIgnored private var auditInFlight = false
+    @ObservationIgnored private var auditNeedsRerun = false
+    @ObservationIgnored private var auditPendingForce = false
+    @ObservationIgnored private var auditPendingDebounceMs: UInt64 = 0
+    @ObservationIgnored private var lastAuditRefreshAt = Date.distantPast
     @ObservationIgnored private var auditSyncDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored private var undoAuditSnapshot: (config: TimeAuditConfig, item: ClarificationItem)?
     @ObservationIgnored private var assistantTask: Task<Void, Never>?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
     @ObservationIgnored private var changeDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var visibilityObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var isMenuBarPopoverOpen = false
+    @ObservationIgnored private var journalDirty = false
+    @ObservationIgnored private var summaryDirty = false
+    @ObservationIgnored private var auditDirty = false
+    @ObservationIgnored private var lastLaunchAtLoginCheck = Date.distantPast
     @ObservationIgnored private var calendar = ReportCalendar.local()
     @ObservationIgnored private var nextQueueScan = Date.distantPast
     @ObservationIgnored private var nextCodexAttempt = Date.distantPast
@@ -256,11 +282,12 @@ final class DaySpoolModel {
                 persistReportSettings()
             }
             configureDefaultLaunchAtLogin()
+            installWindowVisibilityObservers()
             refreshSyncKeyStatus()
             loadTimeAuditAndMessages()
             reloadReports()
-            scheduleDayAnalyticsReload()
-            refreshTimeAuditAnalytics()
+            scheduleDayAnalyticsReload(includeAudit: false)
+            refreshTimeAuditAnalytics(force: true)
             scheduleJournalReload(debounce: false)
             refreshDatabaseStats()
             if ProcessInfo.processInfo.arguments.contains("--generate-today") {
@@ -272,6 +299,99 @@ final class DaySpoolModel {
                     try? await Task.sleep(for: .seconds(4))
                 }
             }
+        }
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for token in visibilityObservers {
+            center.removeObserver(token)
+        }
+    }
+
+    // MARK: - UI Visibility & Deferred Refresh Gating
+
+    private var isMainWindowVisibleOnScreen: Bool {
+        guard let app = NSApp, !app.isHidden else { return false }
+        return app.windows.contains { window in
+            guard window.isVisible, !window.isMiniaturized else { return false }
+            let isMain = window.identifier?.rawValue == "journal"
+                || (window.level == .normal && window.styleMask.contains(.titled))
+            return isMain && window.occlusionState.contains(.visible)
+        }
+    }
+
+    func setMenuBarPopoverOpen(_ open: Bool) {
+        isMenuBarPopoverOpen = open
+        if open && summaryDirty {
+            scheduleTodaySummaryOnlyReload()
+        }
+    }
+
+    func notifyMainWindowVisibilityChanged() {
+        flushDeferredUIRefreshesIfVisible()
+    }
+
+    private func installWindowVisibilityObservers() {
+        guard !testing else { return }
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didUnhideNotification,
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didBecomeKeyNotification
+        ]
+        for name in names {
+            visibilityObservers.append(
+                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.flushDeferredUIRefreshesIfVisible()
+                    }
+                }
+            )
+        }
+    }
+
+    private func flushDeferredUIRefreshesIfVisible() {
+        guard isMainWindowVisibleOnScreen else { return }
+        if summaryDirty {
+            summaryDirty = false
+            scheduleDayAnalyticsReload(includeAudit: false)
+        }
+        if journalDirty && (activeSection == .timeline || activeSection == .files) {
+            journalDirty = false
+            scheduleJournalReload(debounce: false, resetLimit: false)
+        }
+        if auditDirty {
+            auditDirty = false
+            refreshTimeAuditAnalytics(force: true)
+        }
+    }
+
+    /// Runs a detached background operation while properly propagating Swift Task cancellation
+    /// so superseded refreshes stop immediately instead of piling up across cooperative threads.
+    private nonisolated static func runCancellableDetached<T: Sendable>(
+        priority: TaskPriority = .utility,
+        operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        let worker = Task.detached(priority: priority, operation: operation)
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
+    private nonisolated static func runCancellableDetached<T: Sendable>(
+        priority: TaskPriority = .utility,
+        operation: @escaping @Sendable () -> T
+    ) async -> T {
+        let worker = Task.detached(priority: priority, operation: operation)
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
         }
     }
 
@@ -422,9 +542,16 @@ final class DaySpoolModel {
     }
 
     func refreshPermissions() {
+        refreshPermissions(includeLoginItems: true)
+    }
+
+    func refreshPermissions(includeLoginItems: Bool) {
         accessibilityGranted = AXIsProcessTrusted()
         screenGranted = CGPreflightScreenCaptureAccess()
-        refreshLaunchAtLoginStatus()
+        if includeLoginItems {
+            refreshLaunchAtLoginStatus()
+            lastLaunchAtLoginCheck = Date()
+        }
     }
 
     // MARK: - Launch at Login
@@ -762,45 +889,89 @@ final class DaySpoolModel {
         }
     }
 
-    func refreshTimeAuditAnalytics(debounceMs: UInt64 = 0) {
+    func refreshTimeAuditAnalytics(debounceMs: UInt64 = 0, force: Bool = true) {
         guard let store, !testing else { return }
+        if !force {
+            let elapsed = Date().timeIntervalSince(lastAuditRefreshAt)
+            if elapsed < 30 {
+                auditDirty = true
+                return
+            }
+        }
+
+        // Single-flight coalescing: never allow more than one background Time Audit pass
+        // to execute simultaneously. If a pass is already running, cancel it and coalesce
+        // all incoming requests into a single follow-up run once it unwinds.
+        if auditInFlight {
+            auditNeedsRerun = true
+            auditPendingForce = auditPendingForce || force
+            auditPendingDebounceMs = debounceMs
+            auditTask?.cancel()
+            return
+        }
+
         let config = timeAuditConfig
         let legacy = projectCategoryRules
         let cal = calendar
         let selDate = selectedDate
         let now = Date()
+        let priority: TaskPriority = force ? .userInitiated : .utility
 
+        auditDirty = false
+        auditInFlight = true
         auditTask?.cancel()
         auditTask = Task { [weak self] in
+            defer {
+                if let self {
+                    self.auditInFlight = false
+                    if self.auditNeedsRerun {
+                        let nextForce = self.auditPendingForce
+                        let nextDebounce = self.auditPendingDebounceMs
+                        self.auditNeedsRerun = false
+                        self.auditPendingForce = false
+                        self.auditPendingDebounceMs = 0
+                        self.refreshTimeAuditAnalytics(debounceMs: nextDebounce, force: nextForce)
+                    }
+                }
+            }
             if debounceMs > 0 {
                 try? await Task.sleep(for: .milliseconds(debounceMs))
                 guard !Task.isCancelled else { return }
             }
-            let computed = await Task.detached(priority: .userInitiated) { () -> (TimeBreakdown, TimeBreakdown, TimeBreakdown, [ClarificationItem]) in
+            let computed = await Self.runCancellableDetached(priority: priority) { () -> TimeAuditSnapshot? in
+                guard !Task.isCancelled else { return nil }
                 let dayInterval = cal.dateInterval(of: .day, for: selDate) ?? DateInterval(start: selDate, duration: 86_400)
                 let interval14d = DateInterval(start: now.addingTimeInterval(-14 * 86_400), end: now)
                 let interval7d = DateInterval(start: now.addingTimeInterval(-7 * 86_400), end: now)
 
                 let samples14d = (try? store.activitySamples(in: interval14d)) ?? []
-                let samplesDay: [ActivitySample]
-                if dayInterval.start >= interval14d.start && dayInterval.end <= interval14d.end {
-                    samplesDay = samples14d.filter { $0.start < dayInterval.end && $0.end > dayInterval.start }
-                } else {
-                    samplesDay = (try? store.activitySamples(in: dayInterval)) ?? []
-                }
-                let samples7d = samples14d.filter { $0.start < interval7d.end && $0.end > interval7d.start }
+                guard !Task.isCancelled else { return nil }
 
-                let bDay = TimeBreakdownEngine.compute(samples: samplesDay, in: dayInterval, config: config, legacyRules: legacy)
-                let b7d = TimeBreakdownEngine.compute(samples: samples7d, in: interval7d, config: config, legacyRules: legacy)
-                let b14d = TimeBreakdownEngine.compute(samples: samples14d, in: interval14d, config: config, legacyRules: legacy)
-                let pending = ClarificationDetector.detect(samples: samples14d, in: interval14d, config: config, legacyRules: legacy)
-                return (bDay, b7d, b14d, pending)
-            }.value
-            guard !Task.isCancelled, let self else { return }
-            self.selectedDayBreakdown = computed.0
-            self.recent7dBreakdown = computed.1
-            self.recent14dBreakdown = computed.2
-            self.clarifications = computed.3
+                let dayInside14d = dayInterval.start >= interval14d.start && dayInterval.end <= interval14d.end
+                let externalDaySamples: [ActivitySample]?
+                if dayInside14d {
+                    externalDaySamples = nil
+                } else {
+                    externalDaySamples = (try? store.activitySamples(in: dayInterval)) ?? []
+                }
+                guard !Task.isCancelled else { return nil }
+
+                return TimeAuditAnalyzer.analyze(
+                    samples14d: samples14d,
+                    externalDaySamples: externalDaySamples,
+                    dayInterval: dayInterval,
+                    interval7d: interval7d,
+                    interval14d: interval14d,
+                    config: config,
+                    legacyRules: legacy
+                )
+            }
+            guard !Task.isCancelled, let computed, let self else { return }
+            self.lastAuditRefreshAt = Date()
+            self.selectedDayBreakdown = computed.selectedDay
+            self.recent7dBreakdown = computed.recent7d
+            self.recent14dBreakdown = computed.recent14d
+            self.clarifications = computed.clarifications
         }
     }
 
@@ -1215,9 +1386,10 @@ final class DaySpoolModel {
         guard let store else { return }
         statsTask?.cancel()
         statsTask = Task { [weak self] in
-            let stats = await Task.detached(priority: .utility) {
-                (try? store.databaseStats()) ?? .empty
-            }.value
+            let stats = await Self.runCancellableDetached(priority: .utility) {
+                guard !Task.isCancelled else { return DatabaseStats.empty }
+                return (try? store.databaseStats()) ?? .empty
+            }
             guard !Task.isCancelled else { return }
             self?.databaseStats = stats
         }
@@ -1393,9 +1565,21 @@ final class DaySpoolModel {
                         self.applySyncedWorkspaceSettings(from: reloaded)
                     }
                     self.reloadReports()
-                    self.scheduleJournalReload(debounce: false, resetLimit: false)
-                    self.scheduleDayAnalyticsReload()
-                    self.refreshTimeAuditAnalytics()
+                    if self.isMainWindowVisibleOnScreen {
+                        if self.activeSection == .timeline || self.activeSection == .files {
+                            self.scheduleJournalReload(debounce: false, resetLimit: false)
+                        } else {
+                            self.journalDirty = true
+                        }
+                        self.scheduleDayAnalyticsReload(includeAudit: true)
+                    } else {
+                        self.journalDirty = true
+                        self.summaryDirty = true
+                        self.auditDirty = true
+                        if self.isMenuBarPopoverOpen {
+                            self.scheduleTodaySummaryOnlyReload()
+                        }
+                    }
                     self.refreshDatabaseStats()
                 }
             } catch {
@@ -1415,14 +1599,56 @@ final class DaySpoolModel {
     }
 
     private func handleStoreMutation() {
+        let mainVisible = isMainWindowVisibleOnScreen
+        guard mainVisible || isMenuBarPopoverOpen else {
+            // Defer all UI SQLite scans & analytics while DaySpool is hidden/occluded in the background.
+            journalDirty = true
+            summaryDirty = true
+            auditDirty = true
+            return
+        }
+
         changeDebounceTask?.cancel()
+        let delayMs: UInt64 = mainVisible ? 1200 : 800
         changeDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled, let self else { return }
-            if self.isViewingToday || self.showAllDates {
-                self.scheduleJournalReload(debounce: false, resetLimit: false)
+            if self.isMainWindowVisibleOnScreen {
+                if (self.isViewingToday || self.showAllDates) &&
+                    (self.activeSection == .timeline || self.activeSection == .files) {
+                    self.scheduleJournalReload(debounce: false, resetLimit: false)
+                } else {
+                    self.journalDirty = true
+                }
+                self.scheduleDayAnalyticsReload(includeAudit: false)
+                self.refreshTimeAuditAnalytics(force: false)
+            } else if self.isMenuBarPopoverOpen {
+                self.journalDirty = true
+                self.auditDirty = true
+                self.scheduleTodaySummaryOnlyReload()
+            } else {
+                self.journalDirty = true
+                self.summaryDirty = true
+                self.auditDirty = true
             }
-            self.scheduleDayAnalyticsReload()
+        }
+    }
+
+    private func scheduleTodaySummaryOnlyReload() {
+        guard let store else { return }
+        let today = calendar.startOfDay(for: Date())
+        let cal = calendar
+        todayOnlySummaryTask?.cancel()
+        todayOnlySummaryTask = Task { [weak self] in
+            let todaySum = await Self.runCancellableDetached(priority: .utility) { () -> DaySummary? in
+                guard !Task.isCancelled else { return nil }
+                return (try? store.daySummary(for: today, calendar: cal)) ?? .empty(for: today)
+            }
+            guard !Task.isCancelled, let todaySum, let self else { return }
+            self.todaySummary = todaySum
+            if self.isViewingToday {
+                self.daySummary = todaySum
+            }
         }
     }
 
@@ -1443,6 +1669,7 @@ final class DaySpoolModel {
             appFilter == nil && hourFilter == nil
         let trailingNow: Date? = showTrailingIdle ? Date() : nil
 
+        journalDirty = false
         journalTask?.cancel()
         isLoadingJournal = true
         journalTask = Task { [weak self] in
@@ -1452,8 +1679,9 @@ final class DaySpoolModel {
             guard !Task.isCancelled else { return }
             do {
                 if section == .timeline && mode == .story {
-                    let storyEvents = try await Task.detached(priority: .userInitiated) {
-                        try store.queryEvents(
+                    let blocks = try await Self.runCancellableDetached(priority: .userInitiated) { () throws -> [TimelineBlock] in
+                        try Task.checkCancellation()
+                        let storyEvents = try store.queryEvents(
                             in: interval,
                             search: "",
                             kinds: [.activity, .edit, .ocr],
@@ -1461,8 +1689,7 @@ final class DaySpoolModel {
                             limit: interval == nil ? 1500 : 3000,
                             offset: 0
                         )
-                    }.value
-                    let blocks = await Task.detached(priority: .userInitiated) { () -> [TimelineBlock] in
+                        try Task.checkCancellation()
                         let built = TimelineStoryBuilder.build(
                             from: storyEvents,
                             mergeGap: 60,
@@ -1479,14 +1706,15 @@ final class DaySpoolModel {
                             case .activity(let block): return block.matches(search: trimmed)
                             }
                         }
-                    }.value
+                    }
                     guard !Task.isCancelled, let self else { return }
                     self.timelineBlocks = blocks
                     self.hasMoreEvents = false
                     self.isLoadingJournal = false
                 } else {
-                    let fetched = try await Task.detached(priority: .userInitiated) {
-                        try store.queryEvents(
+                    let fetched = try await Self.runCancellableDetached(priority: .userInitiated) { () throws -> [JournalEvent] in
+                        try Task.checkCancellation()
+                        return try store.queryEvents(
                             in: interval,
                             search: searchQuery,
                             kinds: kinds,
@@ -1494,12 +1722,14 @@ final class DaySpoolModel {
                             limit: limit + 1,
                             offset: 0
                         )
-                    }.value
+                    }
                     guard !Task.isCancelled, let self else { return }
                     self.hasMoreEvents = fetched.count > limit
                     self.journal = Array(fetched.prefix(limit))
                     self.isLoadingJournal = false
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.captureError = error.localizedDescription
@@ -1518,28 +1748,34 @@ final class DaySpoolModel {
         return calendar.dateInterval(of: .day, for: selectedDate)
     }
 
-    private func scheduleDayAnalyticsReload() {
+    private func scheduleDayAnalyticsReload(includeAudit: Bool = true) {
         guard let store else { return }
         let date = selectedDate
         let today = calendar.startOfDay(for: Date())
         let cal = calendar
         let viewingToday = cal.isDate(date, inSameDayAs: today)
 
+        summaryDirty = false
         summaryTask?.cancel()
         isLoadingSummary = true
         summaryTask = Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> (DaySummary, DaySummary, [Date]) in
+            let result = await Self.runCancellableDetached(priority: .utility) { () -> (DaySummary, DaySummary, [Date])? in
+                guard !Task.isCancelled else { return nil }
                 let selectedSum = (try? store.daySummary(for: date, calendar: cal)) ?? .empty(for: date)
+                guard !Task.isCancelled else { return nil }
                 let todaySum = viewingToday ? selectedSum : ((try? store.daySummary(for: today, calendar: cal)) ?? .empty(for: today))
+                guard !Task.isCancelled else { return nil }
                 let days = (try? store.activeDays(calendar: cal, limit: 120)) ?? []
                 return (selectedSum, todaySum, days)
-            }.value
-            guard !Task.isCancelled, let self else { return }
+            }
+            guard !Task.isCancelled, let result, let self else { return }
             self.daySummary = result.0
             self.todaySummary = result.1
             self.activeDays = result.2
             self.isLoadingSummary = false
-            self.refreshTimeAuditAnalytics()
+            if includeAudit {
+                self.refreshTimeAuditAnalytics(force: true)
+            }
         }
     }
 
@@ -1566,17 +1802,20 @@ final class DaySpoolModel {
     }
 
     private func poll() {
-        refreshPermissions()
-        guard let store, !testing, fixtureWindow == nil else { return }
         let now = Date()
+        let shouldCheckLogin = isMainWindowVisibleOnScreen || now.timeIntervalSince(lastLaunchAtLoginCheck) >= 60
+        refreshPermissions(includeLoginItems: shouldCheckLogin)
+        guard let store, !testing, fixtureWindow == nil else { return }
         do {
             if syncEnabled, !syncing, now >= nextSyncAt {
                 syncNow(forceExport: false)
             }
             if now >= nextQueueScan {
-                try store.enqueueClosed(now: now.addingTimeInterval(-45), calendar: calendar)
+                let inserted = try store.enqueueClosed(now: now.addingTimeInterval(-45), calendar: calendar)
                 nextQueueScan = now.addingTimeInterval(20)
-                reloadReports()
+                if inserted || statusMessageIsTransientDBError {
+                    reloadReports()
+                }
                 if statusMessageIsTransientDBError {
                     statusMessage = nil
                     statusMessageIsTransientDBError = false

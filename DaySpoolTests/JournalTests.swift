@@ -19,8 +19,8 @@ final class JournalTests: XCTestCase {
         let event = JournalEvent(kind: .activity, start: time, end: time.addingTimeInterval(60),
                                  bundleID: "com.apple.TextEdit", appName: "TextEdit")
         try store.insert(event)
-        try store.enqueueClosed(now: now, calendar: cal)
-        try store.enqueueClosed(now: now.addingTimeInterval(10), calendar: cal)
+        XCTAssertTrue(try store.enqueueClosed(now: now, calendar: cal))
+        XCTAssertFalse(try store.enqueueClosed(now: now.addingTimeInterval(10), calendar: cal))
         XCTAssertEqual(try store.reports().count, 2)
         for kind in ReportKind.activeCases {
             let job = try XCTUnwrap(store.due(now: now))
@@ -194,6 +194,30 @@ final class JournalTests: XCTestCase {
         XCTAssertTrue(privateFocus.isProtected)
         XCTAssertFalse(privateFocus.canReadText)
         XCTAssertFalse(privateFocus.canCaptureWindow)
+
+        let addressBarFocus = FocusSnapshot(window: normalWindow, element: nil, role: kAXTextFieldRole as String,
+                                            subrole: nil, fieldHint: "Address and search bar")
+        XCTAssertFalse(addressBarFocus.isProtected)
+        XCTAssertTrue(addressBarFocus.isAddressBar)
+        XCTAssertTrue(addressBarFocus.canReadText)
+    }
+
+    func testScreenFingerprintSimilaritySkipsTinyJitterButDetectsRealChanges() {
+        let base = Data(repeating: 120, count: 1024)
+        XCTAssertTrue(ScreenTextReader.fingerprintsAreSimilar(base, base))
+
+        // Tiny cursor blink / clock minute tick (2 changed cells) -> visually unchanged
+        var jitter = base
+        jitter[10] = 140
+        jitter[11] = 100
+        XCTAssertTrue(ScreenTextReader.fingerprintsAreSimilar(base, jitter))
+
+        // New paragraph / scroll (20 changed cells) -> triggers fresh OCR
+        var scrolled = base
+        for i in 100..<120 {
+            scrolled[i] = 150
+        }
+        XCTAssertFalse(ScreenTextReader.fingerprintsAreSimilar(base, scrolled))
     }
 
     func testTextDraftBufferUpdatesInPlaceAcrossIMEAndPreservesOnSend() throws {

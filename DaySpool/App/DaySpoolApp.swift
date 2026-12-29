@@ -39,6 +39,7 @@ private struct MainWindowHost: View {
             .onAppear {
                 delegate.model = model
                 delegate.openMainWindow = { openWindow(id: "journal") }
+                model.notifyMainWindowVisibilityChanged()
             }
     }
 }
@@ -310,6 +311,12 @@ struct MenuBarPopoverView: View {
         .padding(14)
         .frame(width: 316)
         .background(DaySpoolPalette.canvasBackground(for: colorScheme))
+        .onAppear {
+            model.setMenuBarPopoverOpen(true)
+        }
+        .onDisappear {
+            model.setMenuBarPopoverOpen(false)
+        }
     }
 
     private func openMainWindow() {
